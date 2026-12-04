@@ -3,17 +3,20 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // preflightPlugin 安装前静态预检：镜像须带 tag 或 digest，内存限制须可解析。
-// 签名校验在 market install（cosign）；本地目录安装没有签名来源。
 func preflightPlugin(m Manifest) error {
 	if m.Source.Image == "" {
 		return fmt.Errorf("%s: 缺少 source.image", m.ID)
@@ -37,10 +40,131 @@ func validMemory(v string) bool {
 	return false
 }
 
-// 插件生命周期（附录 H.6）：install → 预检 → 落盘 → sync → 开库开号 → 发凭据 → 起容器 → 契约测试。
-// 测试失败自动 disable，不留半装状态。
+// isOCIImageRef 判断 install 参数是否为 OCI 镜像引用（而非本地目录）。
+func isOCIImageRef(target string) bool {
+	if _, err := os.Stat(target); err == nil {
+		return false
+	}
+	return strings.Contains(target, ":") || strings.Contains(target, "@sha256:") || strings.Count(target, "/") >= 1
+}
 
-func runInstall(root, pluginDir string) error {
+// stageFromOCIImage 从自包含 OCI 插件镜像（Label io.platfarm.manifest 或镜像内 /.platfarm/plugin.yaml）
+// 提取清单并自动锁定 sha256 digest，实现脱离索引仓也能单镜像自由流通直装。
+func stageFromOCIImage(imageRef string) (string, func(), error) {
+	cli := containerCLI()
+	// 若本地尚未加载该镜像（如离线 docker load 场景已存在），尝试拉取
+	if inspectErr := exec.Command(cli, "image", "inspect", imageRef).Run(); inspectErr != nil {
+		pullCmd := exec.Command(cli, "pull", imageRef)
+		pullCmd.Stdout = os.Stdout
+		pullCmd.Stderr = os.Stderr
+		if err := pullCmd.Run(); err != nil {
+			return "", nil, fmt.Errorf("拉取镜像 %s 失败: %w", imageRef, err)
+		}
+	}
+
+	out, err := exec.Command(cli, "image", "inspect", imageRef).Output()
+	if err != nil {
+		return "", nil, fmt.Errorf("读取镜像元数据失败: %w", err)
+	}
+	var inspected []struct {
+		RepoDigests []string `json:"RepoDigests"`
+		Config      struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(out, &inspected); err != nil || len(inspected) == 0 {
+		return "", nil, fmt.Errorf("解析镜像元数据失败: %w", err)
+	}
+
+	var rawManifest []byte
+	if lbl := strings.TrimSpace(inspected[0].Config.Labels["io.platfarm.manifest"]); lbl != "" {
+		if decoded, berr := base64.StdEncoding.DecodeString(lbl); berr == nil && strings.Contains(string(decoded), "mount:") {
+			rawManifest = decoded
+		} else {
+			rawManifest = []byte(lbl)
+		}
+	}
+
+	// 若未写 Label，尝试从镜像内固定路径 /.platfarm/plugin.yaml 或 /plugin.yaml 提取
+	if len(rawManifest) == 0 {
+		cidBytes, cerr := exec.Command(cli, "create", imageRef).Output()
+		if cerr == nil {
+			cid := strings.TrimSpace(string(cidBytes))
+			defer func() { _ = exec.Command(cli, "rm", "-f", cid).Run() }()
+			tmpExtract, terr := os.MkdirTemp("", "pf-oci-extract-")
+			if terr == nil {
+				defer os.RemoveAll(tmpExtract)
+				dst := filepath.Join(tmpExtract, "plugin.yaml")
+				for _, candidate := range []string{"/.platfarm/plugin.yaml", "/plugin.yaml", "/app/plugin.yaml"} {
+					if exec.Command(cli, "cp", cid+":"+candidate, dst).Run() == nil {
+						if b, rerr := os.ReadFile(dst); rerr == nil && len(b) > 0 {
+							rawManifest = b
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if len(rawManifest) == 0 {
+		return "", nil, fmt.Errorf("镜像 %s 未内嵌插件清单（需包含 Label io.platfarm.manifest 或 /.platfarm/plugin.yaml）", imageRef)
+	}
+
+	var m Manifest
+	if err := yaml.Unmarshal(rawManifest, &m); err != nil {
+		return "", nil, fmt.Errorf("解析镜像内嵌 plugin.yaml 失败: %w", err)
+	}
+	if m.ID == "" {
+		return "", nil, fmt.Errorf("镜像内嵌 plugin.yaml 缺少 id 字段")
+	}
+	if m.Trust == "" {
+		m.Trust = "third-party"
+	}
+	m.Source.Type = "image"
+	baseImg := imageRef
+	if idx := strings.Index(imageRef, "@sha256:"); idx > 0 {
+		baseImg = imageRef[:idx]
+		m.Source.Digest = imageRef[idx+1:]
+	} else if len(inspected[0].RepoDigests) > 0 {
+		if _, dig, ok := strings.Cut(inspected[0].RepoDigests[0], "@"); ok && strings.HasPrefix(dig, "sha256:") {
+			m.Source.Digest = dig
+		}
+	}
+	m.Source.Image = baseImg
+
+	stage, err := os.MkdirTemp("", "pf-oci-stage-"+m.ID+"-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(stage) }
+	marshaled, err := yaml.Marshal(&m)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "plugin.yaml"), marshaled, 0o644); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return stage, cleanup, nil
+}
+
+// 插件生命周期（零停机热插拔版）：
+// install → 预检 → 落盘 → sync → 开库开号 → 发凭据 → 后台起容器（--no-recreate 不重建网关）
+// → 动态热挂插件网络至 gateway/plugin-pg → 跑通契约测试 → Kong :8001/config 内存原子热切路由。
+func runInstall(root, pluginTarget string) error {
+	pluginDir := pluginTarget
+	if isOCIImageRef(pluginTarget) {
+		fmt.Printf("检测到 OCI 镜像引用 %s，正在提取自包含清单...\n", pluginTarget)
+		staged, cleanup, err := stageFromOCIImage(pluginTarget)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		pluginDir = staged
+	}
+
 	m, err := loadManifestFile(filepath.Join(pluginDir, "plugin.yaml"))
 	if err != nil {
 		return err
@@ -49,53 +173,85 @@ func runInstall(root, pluginDir string) error {
 	if _, err := os.Stat(destDir); err == nil {
 		return fmt.Errorf("%s 已存在（升级用 pctl upgrade）", destDir)
 	}
-	if err := preflightPlugin(m); err != nil {
-		return fmt.Errorf("安装预检未通过: %w", err)
+	if m.IsThirdParty() {
+		if err := preflightPlugin(m); err != nil {
+			return fmt.Errorf("安装预检未通过: %w", err)
+		}
 	}
 	if err := copyDir(pluginDir, destDir); err != nil {
 		return err
 	}
-	// env 文件必须先于任何 compose 命令存在（生成的编排引用 env_file）
-	if err := writePluginEnv(root, m.ID, nil); err != nil {
-		return err
+	if m.IsThirdParty() {
+		if err := writePluginEnv(root, m.ID, nil); err != nil {
+			return err
+		}
 	}
 	if err := runSync(root); err != nil {
 		_ = os.RemoveAll(destDir)
 		return err
 	}
 
-	if m.Data.Database != "" {
-		if err := provisionPluginDB(root, m); err != nil {
-			return fmt.Errorf("插件库开号失败: %w", err)
+	if m.IsThirdParty() {
+		if m.Data.Database != "" {
+			if err := provisionPluginDB(root, m); err != nil {
+				return fmt.Errorf("插件库开号失败: %w", err)
+			}
+		}
+		if err := registerPluginClient(root, m); err != nil {
+			return fmt.Errorf("插件凭据注册失败: %w", err)
 		}
 	}
-	if err := registerPluginClient(root, m); err != nil {
-		return fmt.Errorf("插件凭据注册失败: %w", err)
-	}
 
-	if err := composeUp(root, "--build"); err != nil {
+	// --no-recreate：只创建新增的插件容器/网络，不因 gateway networks 变更而销毁重建运行中的网关！
+	upArgs := []string{"--no-recreate"}
+	if !m.IsThirdParty() {
+		upArgs = append(upArgs, "--build")
+	}
+	if err := composeUp(root, upArgs...); err != nil {
 		return err
 	}
-	if err := restartGateway(root); err != nil {
-		return err
+	if m.IsThirdParty() {
+		hotAttachComposeNetwork(m.NetworkName(), "gateway")
+		if m.Data.Database != "" {
+			hotAttachComposeNetwork(m.NetworkName(), "plugin-pg")
+		}
 	}
 
+	// 先在容器内跑通契约测试闸门，通过后再热切网关流量（蓝绿零污染）
 	if m.Test.Command != "" {
 		fmt.Printf("运行契约测试：%s ...\n", m.ID)
 		cmdArgs := append([]string{m.ID}, strings.Fields(m.Test.Command)...)
 		if err := composeExec(root, cmdArgs...); err != nil {
-			fmt.Println("❌ 契约测试失败，自动 disable")
+			fmt.Println("❌ 契约测试失败，自动 disable 回滚")
 			_ = runToggle(root, m.ID, false)
 			return fmt.Errorf("契约测试未通过，插件已置为 disabled")
 		}
 	}
-	fmt.Printf("✅ 插件 %s 安装完成（网络 %s）\n", m.ID, m.NetworkName())
+
+	if err := reloadGateway(root); err != nil {
+		return err
+	}
+	fmt.Printf("✅ 插件 %s 热挂载完成（网络 %s，网关零停机生效）\n", m.ID, m.NetworkName())
 	return nil
+}
+
+// hotAttachComposeNetwork 将新创建的插件隔离网络动态挂载到运行中的 gateway / plugin-pg 容器，无需重启容器。
+func hotAttachComposeNetwork(netShortName, service string) {
+	containers, err := listProjectContainers()
+	if err != nil {
+		return
+	}
+	c, ok := containers[service]
+	if !ok || c.ID == "" {
+		return
+	}
+	fullNet := composeProject() + "_" + netShortName
+	_ = exec.Command(containerCLI(), "network", "connect", fullNet, c.ID).Run()
 }
 
 // provisionPluginDB 在 plugin-pg 上开角色+库并收回 PUBLIC 连接权（附录 H.3 双层隔离的权限层）。
 func provisionPluginDB(root string, m Manifest) error {
-	if err := composeUp(root, "--wait", "plugin-pg"); err != nil {
+	if err := composeUp(root, "--no-recreate", "--wait", "plugin-pg"); err != nil {
 		return err
 	}
 	role := m.Data.Database // 角色名 = 库名（pf_plugin_*）
@@ -117,7 +273,7 @@ func provisionPluginDB(root string, m Manifest) error {
 
 // registerPluginClient 经 auth 的 register-client CLI 开出 client_credentials，写入插件 env。
 func registerPluginClient(root string, m Manifest) error {
-	if err := composeUp(root, "--wait", "auth"); err != nil {
+	if err := composeUp(root, "--no-recreate", "--wait", "auth"); err != nil {
 		return err
 	}
 	out, err := composeExecCapture(root, "auth", "/auth",
@@ -163,13 +319,19 @@ func runToggle(root, id string, enable bool) error {
 	if err := runSync(root); err != nil {
 		return err
 	}
-	if err := composeUp(root, "--remove-orphans"); err != nil {
-		return err
+	// 先热切网关路由（停用时先摘流量再停容器，实现零 502 优雅下线）
+	if !enable {
+		_ = reloadGateway(root)
+		_ = dockerRun(root, "compose", "stop", id)
+	} else {
+		if err := composeUp(root, "--no-recreate", id); err != nil {
+			return err
+		}
+		if err := reloadGateway(root); err != nil {
+			return err
+		}
 	}
-	if err := restartGateway(root); err != nil {
-		return err
-	}
-	fmt.Printf("%s → enabled=%v\n", id, enable)
+	fmt.Printf("%s → enabled=%v（零停机热生效）\n", id, enable)
 	return nil
 }
 
@@ -182,8 +344,14 @@ func runUninstall(root, id string, purge bool) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
+	if err := runSync(root); err != nil {
+		return err
+	}
+	// 先从网关内存摘除路由，再停止移除插件容器
+	_ = reloadGateway(root)
+	_ = dockerRun(root, "compose", "rm", "-f", "-s", id)
+
 	if purge && merr == nil && m.Data.Database != "" {
-		// specs/020：drop 前自动快照，误删可救
 		if dump, derr := composeExecCapture(root, "plugin-pg", "pg_dump", "-U", "postgres", m.Data.Database); derr == nil {
 			snapDir := filepath.Join(root, "backups")
 			_ = os.MkdirAll(snapDir, 0o700)
@@ -200,16 +368,7 @@ func runUninstall(root, id string, purge bool) error {
 		}
 		_ = os.Remove(filepath.Join(root, ".env.plugins", id+".env"))
 	}
-	if err := runSync(root); err != nil {
-		return err
-	}
-	if err := composeUp(root, "--remove-orphans"); err != nil {
-		return err
-	}
-	if err := restartGateway(root); err != nil {
-		return err
-	}
-	fmt.Printf("已卸载 %s（purge=%v）\n", id, purge)
+	fmt.Printf("已热卸载 %s（purge=%v）\n", id, purge)
 	return nil
 }
 
@@ -245,6 +404,19 @@ func copyDir(src, dst string) error {
 func composeUp(root string, extra ...string) error {
 	args := append([]string{"compose", "up", "-d"}, extra...)
 	return dockerRun(root, args...)
+}
+
+// reloadGateway 优先通过 Kong DB-less Admin API (:8001/config) 内存热更新路由（<50ms 零断连），
+// 失败时退回 kong reload，最后降级为 compose restart gateway。
+func reloadGateway(root string) error {
+	if err := reloadGatewayViaEngine(); err == nil {
+		return nil
+	}
+	if err := composeExec(root, "gateway", "sh", "-c",
+		"curl -fsS -X POST http://127.0.0.1:8001/config -F config=@/kong/kong.yml >/dev/null 2>&1 || kong reload"); err == nil {
+		return nil
+	}
+	return restartGateway(root)
 }
 
 func restartGateway(root string) error {

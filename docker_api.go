@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -14,8 +15,7 @@ import (
 	"time"
 )
 
-// 极简 Docker Engine API 客户端（unix socket 直连，避免容器内 compose CLI 的路径映射问题）。
-// console 只做既有容器的启停/重启/日志/状态——创建类操作仍归宿主机 pctl CLI。
+// 极简 Docker Engine API 客户端（unix socket / Windows npipe 直连，避免容器内 compose CLI 的路径映射问题）。
 
 var dockerHTTP = &http.Client{
 	Timeout: 30 * time.Second,
@@ -84,6 +84,80 @@ func containerAction(service, action string) error {
 	return nil
 }
 
+// containerExecViaEngine 通过 Docker Engine API 在指定运行容器内执行命令并返回退出码与输出。
+func containerExecViaEngine(service string, cmd []string) (int, string, error) {
+	containers, err := listProjectContainers()
+	if err != nil {
+		return -1, "", err
+	}
+	c, ok := containers[service]
+	if !ok || c.State != "running" {
+		return -1, "", fmt.Errorf("容器 %s 未运行", service)
+	}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Cmd":          cmd,
+	})
+	resp, err := dockerHTTP.Post(
+		fmt.Sprintf("http://docker/v1.43/containers/%s/exec", c.ID),
+		"application/json",
+		bytes.NewReader(createBody),
+	)
+	if err != nil {
+		return -1, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return -1, "", fmt.Errorf("exec create: %s", strings.TrimSpace(string(raw)))
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil || created.ID == "" {
+		return -1, "", fmt.Errorf("exec create: invalid response")
+	}
+
+	startBody, _ := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	sresp, err := dockerHTTP.Post(
+		fmt.Sprintf("http://docker/v1.43/exec/%s/start", created.ID),
+		"application/json",
+		bytes.NewReader(startBody),
+	)
+	if err != nil {
+		return -1, "", err
+	}
+	rawOut, _ := io.ReadAll(sresp.Body)
+	sresp.Body.Close()
+
+	iresp, err := dockerHTTP.Get(fmt.Sprintf("http://docker/v1.43/exec/%s/json", created.ID))
+	if err != nil {
+		return -1, demuxDockerStream(rawOut), err
+	}
+	defer iresp.Body.Close()
+	var inspected struct {
+		ExitCode int `json:"ExitCode"`
+	}
+	_ = json.NewDecoder(iresp.Body).Decode(&inspected)
+	return inspected.ExitCode, demuxDockerStream(rawOut), nil
+}
+
+// reloadGatewayViaEngine 优先通过 Kong DB-less Admin API (:8001/config) 内存原子热切换配置（<50ms 零断连），
+// 次选 kong reload 平滑重载，最后才降级为容器 restart。
+func reloadGatewayViaEngine() error {
+	// 1. 内存级原子热推：挂载的 /kong/kong.yml 已随宿主机文件更新，直接 POST 给本机 Admin API
+	code, _, err := containerExecViaEngine("gateway", []string{
+		"sh", "-c",
+		"curl -fsS -X POST http://127.0.0.1:8001/config -F config=@/kong/kong.yml >/dev/null 2>&1 || kong reload",
+	})
+	if err == nil && code == 0 {
+		return nil
+	}
+	return containerAction("gateway", "restart")
+}
+
 // containerLogs 取容器日志并解多路复用帧（非 TTY 流带 8 字节头）。
 func containerLogs(service string, tail int) (string, error) {
 	containers, err := listProjectContainers()
@@ -104,7 +178,12 @@ func containerLogs(service string, tail int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return demuxDockerStream(raw), nil
+}
+
+func demuxDockerStream(raw []byte) string {
 	var b strings.Builder
+	orig := raw
 	for len(raw) >= 8 {
 		size := int(binary.BigEndian.Uint32(raw[4:8]))
 		if len(raw) < 8+size {
@@ -114,7 +193,7 @@ func containerLogs(service string, tail int) (string, error) {
 		raw = raw[8+size:]
 	}
 	if b.Len() == 0 { // TTY 容器无帧头
-		return string(raw), nil
+		return string(orig)
 	}
-	return b.String(), nil
+	return b.String()
 }

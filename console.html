@@ -5,17 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script>
 // 本页依赖相对路径请求（fetch('login') 等）：经网关挂载在 /platform/console 时，
-// 缺结尾斜杠会把请求解析到 /platform/login（落到根站点返回 HTML）。统一补斜杠。
+// 缺结尾斜杠会把请求解析到 /platform/login。统一补斜杠。
 if (!location.pathname.endsWith('/')) {
   location.replace(location.pathname + '/' + location.search + location.hash);
 }
 </script>
-<title>Platfarm Console</title>
+<title>PlatFarm Console</title>
 <link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">
 <link rel="stylesheet" href="/platform/ui/v1/tw.css">
 <script src="/platform/ui/v1/pf-ui.js" defer></script>
 <style>
-  /* 布局用 tw 工具类 + pf-ui 组件类；这里只保留无法用 class 表达的根元素高度 */
   html, body.pf-body { height: 100%; }
   .pf-card > h2 {
     display: flex;
@@ -25,12 +24,17 @@ if (!location.pathname.endsWith('/')) {
     font-size: var(--pf-fs-16);
     font-weight: 600;
   }
+  .market-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 16px;
+  }
 </style>
 </head>
 <body class="pf-body">
 <div class="pf-shell">
 <aside class="pf-side">
-  <div class="pf-brand">Platfarm</div>
+  <div class="pf-brand">PlatFarm</div>
   <nav id="nav" class="pf-nav" hidden></nav>
   <div class="mt-auto flex flex-col gap-2 p-2">
     <span id="who" class="pf-muted"></span>
@@ -59,25 +63,69 @@ if (!location.pathname.endsWith('/')) {
 </div>
 
 <div id="wrap" class="flex flex-1 min-h-0" hidden>
+  <!-- 1. 控制台主面板 -->
   <div id="panel" class="flex flex-1 flex-col gap-4 overflow-auto p-6">
     <section class="pf-card">
-      <h2>服务 <pf-button size="sm" onclick="loadServices()">刷新</pf-button></h2>
+      <h2>
+        服务运行态
+        <pf-button size="sm" onclick="loadServices()">刷新</pf-button>
+        <pf-button size="sm" variant="ghost" onclick="reloadGateway()">热重载网关</pf-button>
+      </h2>
       <table class="pf-table"><thead><tr>
         <th>ID</th><th>挂载</th><th>信任</th><th>语言</th><th>状态</th><th>操作</th>
       </tr></thead><tbody id="rows"></tbody></table>
     </section>
-    <section class="pf-card"><h2>日志 <span id="logtitle" class="pf-muted"></span></h2><pre id="logs" class="pf-log">（点击服务行的"日志"查看）</pre></section>
-    <section class="pf-card"><h2>审计</h2><pre id="audit" class="pf-log">-</pre></section>
-    <p class="pf-muted">SSO：登录后打开各应用后台无需再次登录。创建/卸载类操作仍走宿主机 pctl CLI。</p>
+    <section class="pf-card"><h2>容器日志 <span id="logtitle" class="pf-muted"></span></h2><pre id="logs" class="pf-log">（点击服务行的“日志”查看）</pre></section>
+    <section class="pf-card"><h2>操作审计</h2><pre id="audit" class="pf-log">-</pre></section>
+    <p class="pf-muted">零停机热插拔：启停服务或热重载网关均通过 Kong 内存配置原子切换（&lt;50ms，不断开在途连接）。同源 SSO 免二次登录。</p>
   </div>
+
+  <!-- 2. 插件商店面板 -->
+  <div id="market-panel" class="flex flex-1 flex-col gap-4 overflow-auto p-6" hidden>
+    <section class="pf-card">
+      <h2>
+        插件商店（Marketplace）
+        <pf-button size="sm" onclick="loadMarket()">同步索引</pf-button>
+      </h2>
+      <div class="pf-toolbar mb-3">
+        <div class="pf-field" style="min-width:240px;margin:0;">
+          <input id="market-q" placeholder="搜索插件 ID / 名称 / 描述..." oninput="renderMarketGrid()">
+        </div>
+        <span id="market-sources" class="pf-muted"></span>
+      </div>
+      <div id="market-warn" class="mb-3" hidden></div>
+      <div id="market-grid" class="market-grid"></div>
+    </section>
+    <section class="pf-card">
+      <h2>OCI 自包含插件直装 & 孵化生态</h2>
+      <p class="pf-muted mb-2">支持从联邦商城按 Digest 锁定热装，或直接指定携带内嵌清单的 OCI 镜像（公网仓库 / 私有 Harbor / 离线导入包）一键热挂载：</p>
+      <pre class="pf-log">pctl market install &lt;plugin-id&gt;[@version]
+pctl install ghcr.io/platfarmai/svc-cms:latest</pre>
+      <p class="pf-muted mt-2">
+        生态导航：
+        <a class="pf-link" href="https://github.com/platfarmai/market-index" target="_blank" rel="noopener">market-index（官方商城索引）↗</a> ·
+        <a class="pf-link" href="https://github.com/platfarmai/demos" target="_blank" rel="noopener">demos（官方插件孵化仓与已毕业目录）↗</a>
+      </p>
+    </section>
+  </div>
+
+  <!-- 3. 内嵌子服务后台 iframe -->
   <iframe id="frame" class="flex-1 border-0 bg-surface" hidden></iframe>
 </div>
 </div>
 </div>
 
+<!-- 插件权限与安装详情弹窗 -->
+<pf-dialog id="market-dlg" title="插件详情与权限清单">
+  <div id="market-dlg-body" class="flex flex-col gap-3"></div>
+</pf-dialog>
+
 <script>
 const $ = id => document.getElementById(id);
-// Cookie 会话（specs/006）：无需在 JS 持有 token；同源请求自动带 pf_access，Kong 补 Bearer。
+let marketItems = [];
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
 const api = async (path, opts = {}) => {
   const r = await fetch(path, { credentials: 'same-origin', ...opts,
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
@@ -95,7 +143,6 @@ async function login() {
       body: JSON.stringify({ Username: $('u').value, Password: $('p').value }) });
     const body = await r.json();
     if (!r.ok) throw new Error(body.error || '登录失败');
-    // 登录响应已通过 Set-Cookie 写入 pf_access；无需存 localStorage
     enter();
   } catch (e) { $('msg').textContent = e.message; }
 }
@@ -114,16 +161,19 @@ async function enter() {
   loadServices();
 }
 
-async function buildNav() {
+async function buildNav(activeKey = 'console') {
   let apps = [];
   try { apps = await api('api/apps'); } catch {}
   const nav = $('nav'); nav.hidden = false;
-  const tabs = [`<pf-button size="sm" variant="primary" onclick="showConsole(this)">控制台</pf-button>`];
+  const tabs = [
+    `<pf-button size="sm" variant="${activeKey === 'console' ? 'primary' : 'ghost'}" onclick="showConsole(this)">控制台</pf-button>`,
+    `<pf-button size="sm" variant="${activeKey === 'market' ? 'primary' : 'ghost'}" onclick="showMarket(this)">插件商店</pf-button>`
+  ];
   for (const a of apps) {
     if (!a.Embed) {
-      tabs.push(`<pf-button size="sm" variant="ghost" onclick="window.open('${a.URL}','_blank')">${a.Title} ↗</pf-button>`);
+      tabs.push(`<pf-button size="sm" variant="ghost" onclick="window.open('${esc(a.URL)}','_blank')">${esc(a.Title)} ↗</pf-button>`);
     } else {
-      tabs.push(`<pf-button size="sm" variant="ghost" onclick="showApp(this,'${a.URL}')">${a.Title}</pf-button>`);
+      tabs.push(`<pf-button size="sm" variant="ghost" onclick="showApp(this,'${esc(a.URL)}')">${esc(a.Title)}</pf-button>`);
     }
   }
   nav.innerHTML = tabs.join('');
@@ -136,8 +186,22 @@ function setActive(btn) {
   }
   host.setAttribute('variant', 'primary');
 }
-function showConsole(btn) { setActive(btn); $('panel').hidden = false; $('frame').hidden = true; $('frame').src = 'about:blank'; }
-function showApp(btn, url) { setActive(btn); $('panel').hidden = true; $('frame').hidden = false; $('frame').src = url; }
+
+function showConsole(btn) {
+  setActive(btn);
+  $('panel').hidden = false; $('market-panel').hidden = true; $('frame').hidden = true; $('frame').src = 'about:blank';
+}
+
+function showMarket(btn) {
+  setActive(btn);
+  $('panel').hidden = true; $('market-panel').hidden = false; $('frame').hidden = true; $('frame').src = 'about:blank';
+  loadMarket();
+}
+
+function showApp(btn, url) {
+  setActive(btn);
+  $('panel').hidden = true; $('market-panel').hidden = true; $('frame').hidden = false; $('frame').src = url;
+}
 
 function logout() {
   fetch('../../auth/logout', { method: 'POST', credentials: 'same-origin' }).finally(() => location.reload());
@@ -151,11 +215,11 @@ async function loadServices() {
       const tone = (s.State === 'exited' || s.State === 'absent') ? 'danger'
         : (s.State === 'running' ? 'ok' : 'neutral');
       return `<tr>
-      <td>${s.ID}</td><td>${s.Mount}</td><td>${s.Trust}</td><td>${s.Lang}</td>
-      <td><span class="pf-dot" data-tone="${tone}">${stateLabel}</span> <span class="pf-muted">${s.Status}</span></td>
+      <td>${esc(s.ID)}</td><td>${esc(s.Mount)}</td><td>${esc(s.Trust)}</td><td>${esc(s.Lang)}</td>
+      <td><span class="pf-dot" data-tone="${tone}">${esc(stateLabel)}</span> <span class="pf-muted">${esc(s.Status)}</span></td>
       <td>
-        <pf-button size="sm" variant="ghost" onclick="toggle('${s.ID}', ${!s.Enabled})">${s.Enabled ? '停用' : '启用'}</pf-button>
-        <pf-button size="sm" variant="ghost" onclick="logs('${s.ID}')">日志</pf-button>
+        <pf-button size="sm" variant="ghost" onclick="toggle('${esc(s.ID)}', ${!s.Enabled})">${s.Enabled ? '停用' : '启用'}</pf-button>
+        <pf-button size="sm" variant="ghost" onclick="logs('${esc(s.ID)}')">日志</pf-button>
       </td></tr>`;
     }).join('');
     const audit = await api('api/audit');
@@ -164,19 +228,119 @@ async function loadServices() {
 }
 
 async function toggle(id, enable) {
-  if (!confirm(`确认${enable ? '启用' : '停用'} ${id}？（将重新生成网关配置并重启网关）`)) return;
-  try { await api(`api/services/${id}/toggle`, { method: 'POST', body: JSON.stringify({ Enable: enable }) }); }
-  catch (e) { alert(e.message); }
+  const ok = window.pfConfirm
+    ? await pfConfirm(`确认${enable ? '启用' : '停用'} ${id}？（将零停机热更新网关路由）`)
+    : confirm(`确认${enable ? '启用' : '停用'} ${id}？`);
+  if (!ok) return;
+  try {
+    await api(`api/services/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ Enable: enable }) });
+    if (window.pfToast) pfToast(`${id} 已${enable ? '启用' : '停用'}（网关已热更新）`, 'success');
+    await buildNav('console');
+  } catch (e) { alert(e.message); }
   loadServices();
+}
+
+async function reloadGateway() {
+  try {
+    await api('api/gateway/reload', { method: 'POST', body: '{}' });
+    if (window.pfToast) pfToast('Kong 网关路由已零停机热重载', 'success');
+    loadServices();
+  } catch (e) { alert(e.message); }
 }
 
 async function logs(id) {
   $('logtitle').textContent = id;
-  try { $('logs').textContent = (await api(`api/services/${id}/logs`)).logs || '（空）'; }
+  try { $('logs').textContent = (await api(`api/services/${encodeURIComponent(id)}/logs`)).logs || '（空）'; }
   catch (e) { $('logs').textContent = e.message; }
 }
 
-// 启动：cookie 会话存在则直接进入；否则显示登录
+function tierBadge(tier) {
+  if (tier === 'orange') return `<pf-badge tone="warning">权限: 跨服务/出网</pf-badge>`;
+  if (tier === 'yellow') return `<pf-badge tone="neutral">权限: 仅需身份</pf-badge>`;
+  return `<pf-badge tone="success">权限: 零特权</pf-badge>`;
+}
+
+async function loadMarket() {
+  $('market-grid').innerHTML = `<div class="pf-muted">正在同步市场索引...</div>`;
+  $('market-warn').hidden = true;
+  try {
+    const data = await api('api/market');
+    marketItems = data.items || [];
+    $('market-sources').textContent = '索引源: ' + (data.sources || []).join(' , ');
+    if (data.warnings && data.warnings.length > 0 && marketItems.length === 0) {
+      $('market-warn').hidden = false;
+      $('market-warn').innerHTML = `<pf-alert tone="warning">暂时无法连接远程市场索引（${esc(data.warnings[0])}），仍可使用 CLI 本地或镜像直装。</pf-alert>`;
+    }
+    renderMarketGrid();
+  } catch (e) {
+    $('market-grid').innerHTML = `<div class="pf-muted">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderMarketGrid() {
+  const q = ($('market-q').value || '').trim().toLowerCase();
+  const filtered = marketItems.filter(it => !q || (it.id + ' ' + it.title + ' ' + it.desc).toLowerCase().includes(q));
+  if (filtered.length === 0) {
+    $('market-grid').innerHTML = `<pf-empty>未找到匹配的插件条目</pf-empty>`;
+    return;
+  }
+  $('market-grid').innerHTML = filtered.map(it => {
+    const statusBadge = it.installed
+      ? `<pf-badge tone="${it.enabled ? 'success' : 'neutral'}">${it.enabled ? '已安装·运行中' : '已安装·已停用'}</pf-badge>`
+      : `<pf-badge tone="neutral">未安装</pf-badge>`;
+    return `<article class="pf-card flex flex-col gap-2">
+      <div class="flex items-center justify-between gap-2">
+        <strong>${esc(it.title || it.id)}</strong>
+        ${statusBadge}
+      </div>
+      <div class="flex items-center gap-2 flex-wrap">
+        <code class="pf-code">${esc(it.id)}${it.latestVersion ? '@' + esc(it.latestVersion) : ''}</code>
+        ${tierBadge(it.permissionTier)}
+      </div>
+      <p class="pf-muted flex-1" style="margin:4px 0;">${esc(it.desc || '暂无描述')}</p>
+      <div class="flex items-center gap-2 mt-auto">
+        <pf-button size="sm" variant="primary" onclick="openMarketDetail('${esc(it.id)}')">权限详情 / 安装</pf-button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+async function openMarketDetail(id) {
+  try {
+    const data = await api(`api/market/info?id=${encodeURIComponent(id)}`);
+    const entry = data.entry || {};
+    const ver = (entry.versions && entry.versions[0]) || {};
+    const m = ver.manifest || {};
+    const perms = m.permissions || {};
+    const calls = (perms.calls || []).join(', ') || '无';
+    const egress = (perms.egress || []).join(', ') || '断外网隔离（无出网）';
+    const identity = perms.needs_identity ? '需要读取登录用户身份（RS256 公钥）' : '不需要用户身份';
+    const cmd = `pctl market install ${entry.id}${ver.version ? '@' + ver.version : ''}`;
+    $('market-dlg-body').innerHTML = `
+      <div class="flex items-center gap-2 flex-wrap">
+        <strong>${esc(entry.title || entry.id)}</strong>
+        <code class="pf-code">${esc(entry.id)}@${esc(ver.version || 'latest')}</code>
+        ${tierBadge(data.permissionTier)}
+      </div>
+      <p class="pf-muted" style="margin:0;">${esc(entry.desc || '')}</p>
+      <div class="pf-kv">
+        <div><span class="pf-muted">镜像与锁定 Digest：</span><code class="pf-code">${esc(ver.image || '-')}@${esc((ver.digest || '').slice(0, 23))}...</code></div>
+        <div><span class="pf-muted">身份权限：</span>${esc(identity)}</div>
+        <div><span class="pf-muted">跨服务调用 (calls)：</span><code class="pf-code">${esc(calls)}</code></div>
+        <div><span class="pf-muted">外网白名单 (egress)：</span><code class="pf-code">${esc(egress)}</code></div>
+      </div>
+      <div>
+        <div class="pf-muted mb-1">一键沙箱热挂载命令（自动开独立库 + 验签 + 契约三件套 + 零停机切流）：</div>
+        <pre class="pf-log">${esc(cmd)}</pre>
+      </div>
+    `;
+    const dlg = $('market-dlg');
+    if (dlg && dlg.show) dlg.show();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
 fetch('../../auth/me', { credentials: 'same-origin' }).then(r => { if (r.ok) enter(); else showLogin(); }).catch(showLogin);
 </script>
 </body>

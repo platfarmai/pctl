@@ -22,8 +22,8 @@ import (
 //go:embed console.html
 var consoleHTML []byte
 
-// runServe：svc-console —— pctl 的 Web 外壳（附录 H.6 最小版）。
-// 只读投影 + 既有容器启停；写操作全部经 pctl 内部函数落文件，不产生第二真相源。
+// runServe：svc-console —— pctl 的 Web 外壳（附录 H.6 + 零停机热重载与可视化插件商店）。
+// 真相源始终为清单文件；启停/网关重载通过 Docker Engine Socket 原子执行。
 func runServe(root string) error {
 	pub, err := loadPublicKey()
 	if err != nil {
@@ -37,23 +37,25 @@ func runServe(root string) error {
 		_, _ = w.Write(consoleHTML)
 	})
 	mux.HandleFunc("POST /login", s.handleLogin)
-	// specs/028：pf-ui 组件库静态分发（公开资产无鉴权；文件真相源 = 平台根 platform/ui/，
-	// 网关公开路由 /platform/ui 直达；版本化目录 v1/v2 即升级路径）
+	// specs/028：pf-ui 组件库静态分发（公开资产无鉴权）
 	uiDir := filepath.Join(root, "platform", "ui")
 	uiFS := http.StripPrefix("/platform/ui/", http.FileServer(http.Dir(uiDir)))
 	mux.HandleFunc("GET /platform/ui/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		uiFS.ServeHTTP(w, r)
 	})
-	// 加密 SDK 与组件库同源（附录 F）。源文件在 sdk/js，不复制进 platform/ui。
 	sdkJS := http.StripPrefix("/platform/ui/v1/", http.FileServer(http.Dir(filepath.Join(root, "sdk", "js"))))
 	mux.HandleFunc("GET /platform/ui/v1/pf-crypto.js", sdkJS.ServeHTTP)
 	mux.HandleFunc("GET /platform/ui/v1/pf-crypto-core.js", sdkJS.ServeHTTP)
+
 	mux.HandleFunc("GET /api/services", s.admin(s.handleServices))
 	mux.HandleFunc("GET /api/apps", s.admin(s.handleApps))
 	mux.HandleFunc("POST /api/services/{id}/toggle", s.admin(s.handleToggle))
+	mux.HandleFunc("POST /api/gateway/reload", s.admin(s.handleGatewayReload))
 	mux.HandleFunc("GET /api/services/{id}/logs", s.admin(s.handleLogs))
 	mux.HandleFunc("GET /api/audit", s.admin(s.handleAudit))
+	mux.HandleFunc("GET /api/market", s.admin(s.handleMarketCatalog))
+	mux.HandleFunc("GET /api/market/info", s.admin(s.handleMarketInfo))
 
 	fmt.Println("pctl console listening on :8080")
 	return http.ListenAndServe(":8080", mux)
@@ -136,7 +138,6 @@ func (s *console) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	// 透传 auth 的 Set-Cookie（pf_access），让浏览器拿到 SSO 会话（specs/006）
 	for _, c := range resp.Header["Set-Cookie"] {
 		w.Header().Add("Set-Cookie", c)
 	}
@@ -220,24 +221,88 @@ func (s *console) handleToggle(w http.ResponseWriter, r *http.Request, user stri
 		jsonErr(w, 500, err.Error())
 		return
 	}
-	if err := runSync(s.root); err != nil { // 真相源仍是文件：console 只是改清单状态 + 重新生成
+	if err := runSync(s.root); err != nil {
 		jsonErr(w, 500, "sync: "+err.Error())
 		return
 	}
 	action := "stop"
 	if in.Enable {
 		action = "start"
-	}
-	if err := containerAction(id, action); err != nil {
-		jsonErr(w, 500, err.Error())
-		return
-	}
-	if err := containerAction("gateway", "restart"); err != nil {
-		jsonErr(w, 500, "gateway restart: "+err.Error())
-		return
+		if err := containerAction(id, action); err != nil {
+			jsonErr(w, 500, err.Error())
+			return
+		}
+		if err := reloadGatewayViaEngine(); err != nil {
+			jsonErr(w, 500, "gateway reload: "+err.Error())
+			return
+		}
+	} else {
+		// 停用时先从网关内存摘除路由，再停止容器，避免在途请求 502
+		if err := reloadGatewayViaEngine(); err != nil {
+			jsonErr(w, 500, "gateway reload: "+err.Error())
+			return
+		}
+		if err := containerAction(id, action); err != nil {
+			jsonErr(w, 500, err.Error())
+			return
+		}
 	}
 	s.audit(user, action, id)
 	writeJSONResp(w, map[string]bool{"ok": true})
+}
+
+func (s *console) handleGatewayReload(w http.ResponseWriter, _ *http.Request, user string) {
+	if err := runSync(s.root); err != nil {
+		jsonErr(w, 500, "sync: "+err.Error())
+		return
+	}
+	if err := reloadGatewayViaEngine(); err != nil {
+		jsonErr(w, 500, "gateway reload: "+err.Error())
+		return
+	}
+	s.audit(user, "reload-gateway", "gateway")
+	writeJSONResp(w, map[string]bool{"ok": true})
+}
+
+func (s *console) handleMarketCatalog(w http.ResponseWriter, _ *http.Request, _ string) {
+	manifests, _ := loadManifests(s.root)
+	installedMap := map[string]Manifest{}
+	for _, m := range manifests {
+		installedMap[m.ID] = m
+	}
+	items, errs := listAllMarketCatalog()
+	for i := range items {
+		if local, ok := installedMap[items[i].ID]; ok {
+			items[i].Installed = true
+			items[i].Enabled = local.IsEnabled()
+		}
+	}
+	writeJSONResp(w, map[string]any{
+		"sources": marketIndexSources(),
+		"items":   items,
+		"warnings": errs,
+	})
+}
+
+func (s *console) handleMarketInfo(w http.ResponseWriter, r *http.Request, _ string) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		jsonErr(w, 400, "id query parameter required")
+		return
+	}
+	entry, err := loadMarketEntryAnySource(id)
+	if err != nil {
+		jsonErr(w, 404, err.Error())
+		return
+	}
+	tier := "green"
+	if latest, verr := pickVersion(entry, ""); verr == nil {
+		tier = permissionTier(latest.Manifest)
+	}
+	writeJSONResp(w, map[string]any{
+		"entry":          entry,
+		"permissionTier": tier,
+	})
 }
 
 func (s *console) handleLogs(w http.ResponseWriter, r *http.Request, _ string) {
@@ -262,13 +327,26 @@ func (s *console) audit(user, action, target string) {
 	entry, _ := json.Marshal(map[string]string{
 		"ts": time.Now().Format(time.RFC3339), "user": user, "action": action, "target": target,
 	})
-	f, err := os.OpenFile(filepath.Join(s.root, ".console-audit.jsonl"),
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
+	if f, err := os.OpenFile(filepath.Join(s.root, ".console-audit.jsonl"),
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		_, _ = f.Write(append(entry, '\n'))
+		_ = f.Close()
 	}
-	defer f.Close()
-	_, _ = f.Write(append(entry, '\n'))
+	// 多机兼容：异步投递至统一合规审计底座 svc-audit（若已启用），不阻塞当前操作
+	go func(actor, act, tgt string) {
+		auditURL := envOr("AUDIT_INTERNAL_URL", "http://svc-audit:8080/internal/audit/events")
+		payload, _ := json.Marshal(map[string]any{
+			"service": "console",
+			"actor":   actor,
+			"action":  act,
+			"target":  tgt,
+		})
+		client := &http.Client{Timeout: 1500 * time.Millisecond}
+		resp, err := client.Post(auditURL, "application/json", bytes.NewReader(payload))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}(user, action, target)
 }
 
 func jsonErr(w http.ResponseWriter, code int, msg string) {

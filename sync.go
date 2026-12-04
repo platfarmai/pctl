@@ -50,6 +50,18 @@ func runSync(root string) error {
 	if v := envFromRoot(root, "PF_REDIS_EXTERNAL"); v != "" {
 		os.Setenv("PF_REDIS_EXTERNAL", v)
 	}
+	for _, m := range manifests {
+		if v := envFromRoot(root, scopedEnvName(m.ID, "UPSTREAMS")); v != "" {
+			os.Setenv(scopedEnvName(m.ID, "UPSTREAMS"), v)
+		} else {
+			os.Unsetenv(scopedEnvName(m.ID, "UPSTREAMS"))
+		}
+	}
+	if v := envFromRoot(root, "AUTH_UPSTREAMS"); v != "" {
+		os.Setenv("AUTH_UPSTREAMS", v)
+	} else {
+		os.Unsetenv("AUTH_UPSTREAMS")
+	}
 	kong := renderKong(enabled, pubPEM, redisRateLimit())
 	if err := os.WriteFile(filepath.Join(root, "gateway", "kong.yml"), []byte(kong), 0o644); err != nil {
 		return fmt.Errorf("write kong.yml: %w", err)
@@ -633,6 +645,23 @@ func yamlPath(p string) string {
 	return "\"" + p + "\""
 }
 
+// serviceUpstreamTargets 解析多机部署下服务的多节点上游实例列表（例如 SVC_AI_UPSTREAMS=10.0.1.11:8080,10.0.1.12:8080）。
+// 未设置时返回 nil，退回默认容器 DNS 单 URL 模式（单机 Compose 与 K8s Service DNS 原生适用）。
+func serviceUpstreamTargets(svcID string) []string {
+	envKey := scopedEnvName(svcID, "UPSTREAMS")
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return nil
+	}
+	var targets []string
+	for _, part := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			targets = append(targets, t)
+		}
+	}
+	return targets
+}
+
 func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 	// 根站点插件（mount.website）：根路由 "/" 改指站点服务；无站点时仍指 auth 平台索引。
 	hasWebsite := false
@@ -641,11 +670,29 @@ func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 			hasWebsite = true
 		}
 	}
+	type upstreamGroup struct {
+		name    string
+		targets []string
+	}
+	var upstreams []upstreamGroup
+
+	serviceURL := func(id string, port int) string {
+		if port <= 0 {
+			port = 8080
+		}
+		if targets := serviceUpstreamTargets(id); len(targets) > 0 {
+			upName := id + ".upstream"
+			upstreams = append(upstreams, upstreamGroup{name: upName, targets: targets})
+			return fmt.Sprintf("http://%s:%d", upName, port)
+		}
+		return fmt.Sprintf("http://%s:%d", id, port)
+	}
+
 	var b strings.Builder
 	b.WriteString("_format_version: \"3.0\"\n\n")
 	b.WriteString(generatedHeader)
 	b.WriteString("services:\n")
-	b.WriteString("  - name: auth\n    url: http://auth:8080\n    retries: 2\n    routes:\n")
+	fmt.Fprintf(&b, "  - name: auth\n    url: %s\n    retries: 2\n    routes:\n", serviceURL("auth", 8080))
 	b.WriteString("      - name: auth-route\n        paths: [\"/auth\"]\n        strip_path: false\n        plugins:\n")
 	b.WriteString(rateLimitYAML(60, "          "))
 	b.WriteString("      - name: oauth-token\n        paths: [\"/oauth/token\"]\n        methods: [\"POST\"]\n        strip_path: false\n        plugins:\n")
@@ -663,7 +710,7 @@ func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 	// pf-ui 组件库（specs/028）：公开静态资产，全部 console/账号页同源引用
 	b.WriteString("      - name: platform-ui\n        paths: [\"/platform/ui\"]\n        strip_path: false\n")
 	for _, m := range manifests {
-		fmt.Fprintf(&b, "\n  - name: %s\n    url: http://%s:%d\n    retries: 2\n    routes:\n", m.ID, m.ID, m.Runtime.Port)
+		fmt.Fprintf(&b, "\n  - name: %s\n    url: %s\n    retries: 2\n    routes:\n", m.ID, serviceURL(m.ID, m.Runtime.Port))
 		if m.Mount.Website {
 			// 根站点：单一公开路由占据 "/"（Kong 最长前缀匹配，/auth、/api/*、/platform/* 仍优先命中）
 			fmt.Fprintf(&b, "      - name: %s-root\n        paths: [\"/\"]\n        strip_path: false\n", m.ID)
@@ -758,6 +805,15 @@ consumers:
 `)
 	for _, line := range strings.Split(strings.TrimRight(pubPEM, "\n"), "\n") {
 		b.WriteString("          " + line + "\n")
+	}
+	if len(upstreams) > 0 {
+		b.WriteString("\n# 多机无 K8s 部署时的上游实例池与被动熔断探活（由 *_UPSTREAMS 自动生成）\nupstreams:\n")
+		for _, u := range upstreams {
+			fmt.Fprintf(&b, "  - name: %s\n    algorithm: round-robin\n    healthchecks:\n      passive:\n        unhealthy:\n          http_failures: 3\n          tcp_failures: 2\n          timeouts: 3\n    targets:\n", u.name)
+			for _, t := range u.targets {
+				fmt.Fprintf(&b, "      - target: %s\n        weight: 100\n", t)
+			}
+		}
 	}
 	return b.String()
 }

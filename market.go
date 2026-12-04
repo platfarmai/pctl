@@ -13,32 +13,61 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 插件市场 M1（specs/008）：git 索引 + digest 锁定安装。
-// 索引条目 plugins/<id>/index.yaml：一个插件的全部已发布版本。
+// 插件市场 M1+M2（specs/008 + 多源联邦与权限评级）：
+// 支持官方市场 + 企业私有市场多源聚合（PF_MARKET_REGISTRIES），强制 digest 锁定与权限分级展示。
 
 const defaultMarketIndex = "https://raw.githubusercontent.com/platfarmai/market-index/main"
 
 type marketVersion struct {
-	Version   string   `yaml:"version"`
-	Image     string   `yaml:"image"`
-	Digest    string   `yaml:"digest"`
-	Manifest  Manifest `yaml:"manifest"`
-	Published string   `yaml:"published"`
-	Signature *sigRef  `yaml:"signature"` // cosign 验签引用（specs/012）
+	Version   string   `yaml:"version" json:"version"`
+	Image     string   `yaml:"image" json:"image"`
+	Digest    string   `yaml:"digest" json:"digest"`
+	Manifest  Manifest `yaml:"manifest" json:"manifest"`
+	Published string   `yaml:"published" json:"published"`
+	Signature *sigRef  `yaml:"signature" json:"signature,omitempty"` // cosign 验签引用（specs/012）
 }
 
 type sigRef struct {
-	Mode      string `yaml:"mode"`      // keyless | key
-	Identity  string `yaml:"identity"`  // keyless: 证书身份
-	Issuer    string `yaml:"issuer"`    // keyless: OIDC issuer
-	PublicKey string `yaml:"publicKey"` // key: PEM 或路径
+	Mode      string `yaml:"mode" json:"mode"`
+	Identity  string `yaml:"identity" json:"identity,omitempty"`
+	Issuer    string `yaml:"issuer" json:"issuer,omitempty"`
+	PublicKey string `yaml:"publicKey" json:"publicKey,omitempty"`
 }
 
 type marketEntry struct {
-	ID       string          `yaml:"id"`
-	Title    string          `yaml:"title"`
-	Desc     string          `yaml:"desc"`
-	Versions []marketVersion `yaml:"versions"`
+	ID       string          `yaml:"id" json:"id"`
+	Title    string          `yaml:"title" json:"title"`
+	Desc     string          `yaml:"desc" json:"desc"`
+	Source   string          `yaml:"-" json:"source,omitempty"`
+	Versions []marketVersion `yaml:"versions" json:"versions"`
+}
+
+type marketCatalogItem struct {
+	ID             string `yaml:"id" json:"id"`
+	Title          string `yaml:"title" json:"title"`
+	Desc           string `yaml:"desc" json:"desc"`
+	Source         string `yaml:"-" json:"source"`
+	LatestVersion  string `yaml:"-" json:"latestVersion,omitempty"`
+	PermissionTier string `yaml:"-" json:"permissionTier,omitempty"`
+	Installed      bool   `yaml:"-" json:"installed"`
+	Enabled        bool   `yaml:"-" json:"enabled"`
+}
+
+// marketIndexSources 返回按优先级排序的市场索引源列表：
+// PF_MARKET_REGISTRIES（逗号分隔多源联邦） > PF_MARKET_INDEX > 官方默认源。
+func marketIndexSources() []string {
+	if raw := strings.TrimSpace(os.Getenv("PF_MARKET_REGISTRIES")); raw != "" {
+		var out []string
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimRight(strings.TrimSpace(part), "/"); s != "" {
+				out = append(out, s)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{marketIndexBase()}
 }
 
 func marketIndexBase() string {
@@ -48,18 +77,28 @@ func marketIndexBase() string {
 	return defaultMarketIndex
 }
 
+// permissionTier 计算插件权限风险等级（green=零特权 / yellow=仅需身份 / orange=跨服务调用或外网出站）。
+func permissionTier(m Manifest) string {
+	if len(m.Permissions.Calls) > 0 || len(m.Permissions.Egress) > 0 {
+		return "orange"
+	}
+	if m.Permissions.NeedsIdentity {
+		return "yellow"
+	}
+	return "green"
+}
+
 // fetchIndexFile 读取索引下的一个相对路径，支持 file:// 与 http(s)。
 func fetchIndexFile(base, rel string) ([]byte, error) {
 	if strings.HasPrefix(base, "file://") {
 		p := strings.TrimPrefix(base, "file://")
-		// file:///C:/x → /C:/x → C:/x（去掉盘符前多余的 /）
 		if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 			p = p[1:]
 		}
 		return os.ReadFile(filepath.Join(filepath.FromSlash(p), filepath.FromSlash(rel)))
 	}
 	url := base + "/" + rel
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 8 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s: %w", url, err)
@@ -83,7 +122,69 @@ func loadMarketEntry(base, id string) (marketEntry, error) {
 	if e.ID == "" {
 		e.ID = id
 	}
+	e.Source = base
 	return e, nil
+}
+
+func loadMarketEntryAnySource(id string) (marketEntry, error) {
+	var lastErr error
+	for _, src := range marketIndexSources() {
+		e, err := loadMarketEntry(src, id)
+		if err == nil {
+			return e, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no market registries configured")
+	}
+	return marketEntry{}, lastErr
+}
+
+// listAllMarketCatalog 聚合全部已配置市场源的 catalog.yaml，供 CLI 搜索与管理台商店 UI 展示。
+func listAllMarketCatalog() ([]marketCatalogItem, []string) {
+	sources := marketIndexSources()
+	seen := map[string]bool{}
+	var items []marketCatalogItem
+	var errs []string
+	for _, src := range sources {
+		raw, err := fetchIndexFile(src, "catalog.yaml")
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		var catalog struct {
+			Plugins []struct {
+				ID    string `yaml:"id"`
+				Title string `yaml:"title"`
+				Desc  string `yaml:"desc"`
+			} `yaml:"plugins"`
+		}
+		if err := yaml.Unmarshal(raw, &catalog); err != nil {
+			errs = append(errs, fmt.Sprintf("parse %s/catalog.yaml: %v", src, err))
+			continue
+		}
+		for _, p := range catalog.Plugins {
+			if seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			item := marketCatalogItem{
+				ID:     p.ID,
+				Title:  p.Title,
+				Desc:   p.Desc,
+				Source: src,
+			}
+			if entry, eerr := loadMarketEntry(src, p.ID); eerr == nil {
+				if latest, verr := pickVersion(entry, ""); verr == nil {
+					item.LatestVersion = latest.Version
+					item.PermissionTier = permissionTier(latest.Manifest)
+				}
+			}
+			items = append(items, item)
+		}
+	}
+	return items, errs
 }
 
 // pickVersion 选指定版本；ver 为空取最新（按 published 倒序，退化为切片末尾）。
@@ -115,19 +216,19 @@ func runMarket(root string, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("用法: pctl market <search|info|install> ...")
 	}
-	base := marketIndexBase()
 	switch args[0] {
 	case "search":
-		if len(args) < 2 {
-			return fmt.Errorf("用法: pctl market search <关键词>")
+		q := ""
+		if len(args) >= 2 {
+			q = args[1]
 		}
-		return marketSearch(base, args[1])
+		return marketSearch(q)
 	case "info":
 		if len(args) < 2 {
 			return fmt.Errorf("用法: pctl market info <id>[@版本]")
 		}
 		id, ver := splitIDVer(args[1])
-		return marketInfo(base, id, ver)
+		return marketInfo(id, ver)
 	case "install":
 		dryRun := false
 		var target string
@@ -142,46 +243,40 @@ func runMarket(root string, args []string) error {
 			return fmt.Errorf("用法: pctl market install <id>[@版本] [--dry-run]")
 		}
 		id, ver := splitIDVer(target)
-		return marketInstall(root, base, id, ver, dryRun)
+		return marketInstall(root, id, ver, dryRun)
 	default:
 		return fmt.Errorf("未知子命令 %q（search|info|install）", args[0])
 	}
 }
 
-func marketSearch(base, q string) error {
-	// 索引根 catalog.yaml 列出所有插件 id/title/desc，供离线搜索
-	raw, err := fetchIndexFile(base, "catalog.yaml")
-	if err != nil {
-		return fmt.Errorf("读取 catalog.yaml 失败（索引仓需提供）: %w", err)
-	}
-	var catalog struct {
-		Plugins []struct{ ID, Title, Desc string } `yaml:"plugins"`
-	}
-	if err := yaml.Unmarshal(raw, &catalog); err != nil {
-		return err
+func marketSearch(q string) error {
+	items, errs := listAllMarketCatalog()
+	if len(items) == 0 && len(errs) > 0 {
+		return fmt.Errorf("读取市场目录失败: %s", strings.Join(errs, "; "))
 	}
 	ql := strings.ToLower(q)
-	fmt.Printf("%-24s %-20s %s\n", "ID", "TITLE", "DESC")
-	for _, p := range catalog.Plugins {
+	fmt.Printf("%-24s %-12s %-10s %-20s %s\n", "ID", "LATEST", "PERM", "TITLE", "DESC")
+	for _, p := range items {
 		hay := strings.ToLower(p.ID + " " + p.Title + " " + p.Desc)
-		if strings.Contains(hay, ql) {
-			fmt.Printf("%-24s %-20s %s\n", p.ID, p.Title, p.Desc)
+		if ql == "" || strings.Contains(hay, ql) {
+			fmt.Printf("%-24s %-12s %-10s %-20s %s\n", p.ID, p.LatestVersion, p.PermissionTier, p.Title, p.Desc)
 		}
 	}
 	return nil
 }
 
-func marketInfo(base, id, ver string) error {
-	e, err := loadMarketEntry(base, id)
+func marketInfo(id, ver string) error {
+	e, err := loadMarketEntryAnySource(id)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s — %s\n%s\n\n", e.ID, e.Title, e.Desc)
+	fmt.Printf("%s — %s (源: %s)\n%s\n\n", e.ID, e.Title, e.Source, e.Desc)
 	for _, v := range e.Versions {
 		if ver != "" && v.Version != ver {
 			continue
 		}
-		fmt.Printf("版本 %s (%s)\n  镜像: %s@%s\n", v.Version, v.Published, v.Image, v.Digest)
+		fmt.Printf("版本 %s (%s) [权限评级: %s]\n  镜像: %s@%s\n",
+			v.Version, v.Published, permissionTier(v.Manifest), v.Image, v.Digest)
 		if len(v.Manifest.Permissions.Calls) > 0 {
 			fmt.Printf("  权限-调用: %s\n", strings.Join(v.Manifest.Permissions.Calls, ", "))
 		}
@@ -195,8 +290,8 @@ func marketInfo(base, id, ver string) error {
 	return nil
 }
 
-func marketInstall(root, base, id, ver string, dryRun bool) error {
-	e, err := loadMarketEntry(base, id)
+func marketInstall(root, id, ver string, dryRun bool) error {
+	e, err := loadMarketEntryAnySource(id)
 	if err != nil {
 		return err
 	}
@@ -205,10 +300,9 @@ func marketInstall(root, base, id, ver string, dryRun bool) error {
 		return err
 	}
 	if v.Digest == "" {
-		return fmt.Errorf("%s@%s 索引缺 digest，拒绝安装（M1 强制 digest 锁定）", id, v.Version)
+		return fmt.Errorf("%s@%s 索引缺 digest，拒绝安装（强制 digest 锁定）", id, v.Version)
 	}
 
-	// 用内嵌 manifest 作底，覆盖为第三方镜像来源 + digest
 	m := v.Manifest
 	m.ID = id
 	m.Trust = "third-party"
@@ -216,7 +310,8 @@ func marketInstall(root, base, id, ver string, dryRun bool) error {
 	m.Source.Image = v.Image
 	m.Source.Digest = v.Digest
 
-	fmt.Printf("即将安装 %s@%s\n  镜像: %s@%s\n", id, v.Version, v.Image, v.Digest)
+	fmt.Printf("即将安装 %s@%s [权限评级: %s]\n  镜像: %s@%s\n",
+		id, v.Version, permissionTier(m), v.Image, v.Digest)
 	if len(m.Permissions.Calls) > 0 {
 		fmt.Printf("  申请权限（calls）: %s\n", strings.Join(m.Permissions.Calls, ", "))
 	}
@@ -224,14 +319,12 @@ func marketInstall(root, base, id, ver string, dryRun bool) error {
 		fmt.Printf("  申请出网（egress）: %s\n", strings.Join(m.Permissions.Egress, ", "))
 	}
 
-	// cosign 验签（specs/012）：dry-run 不验，真实安装前对 image@digest 验签
 	if !dryRun {
 		if err := verifySignature(v.Image+"@"+v.Digest, v.Signature); err != nil {
 			return err
 		}
 	}
 
-	// 落盘到临时插件目录，复用既有 install 闸门
 	stage, err := os.MkdirTemp("", "pf-market-"+id+"-")
 	if err != nil {
 		return err

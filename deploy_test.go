@@ -217,3 +217,45 @@ func TestStageSDK_whenGoService_thenCopiesAllGoSDKPackagesWithoutTests(t *testin
 		}
 	}
 }
+
+func TestRenderKong_whenMultiHostUpstreamsConfigured_thenEmitsUpstreamGroupWithHealthcheck(t *testing.T) {
+	t.Setenv("SVC_AI_UPSTREAMS", "10.0.1.11:8080, 10.0.1.12:8080")
+	var m Manifest
+	m.ID = "svc-ai"
+	m.Mount.Path = "/api/ai"
+	m.Runtime.Port = 8080
+
+	out := renderKong([]Manifest{m}, "-----BEGIN PUBLIC KEY-----\ntest\n-----END PUBLIC KEY-----", false)
+	for _, want := range []string{
+		"url: http://svc-ai.upstream:8080",
+		"upstreams:",
+		"name: svc-ai.upstream",
+		"target: 10.0.1.11:8080",
+		"target: 10.0.1.12:8080",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("renderKong missing %q in output:\n%s", want, out)
+		}
+	}
+}
+
+func TestPermissionTierAndMarketSources(t *testing.T) {
+	var m Manifest
+	if got := permissionTier(m); got != "green" {
+		t.Fatalf("want green, got %s", got)
+	}
+	m.Permissions.NeedsIdentity = true
+	if got := permissionTier(m); got != "yellow" {
+		t.Fatalf("want yellow, got %s", got)
+	}
+	m.Permissions.Calls = []string{"svc-file:read"}
+	if got := permissionTier(m); got != "orange" {
+		t.Fatalf("want orange, got %s", got)
+	}
+
+	t.Setenv("PF_MARKET_REGISTRIES", "https://a.example.com/idx/, file:///tmp/local-market/")
+	srcs := marketIndexSources()
+	if len(srcs) != 2 || srcs[0] != "https://a.example.com/idx" || srcs[1] != "file:///tmp/local-market" {
+		t.Fatalf("unexpected marketIndexSources: %+v", srcs)
+	}
+}

@@ -203,7 +203,11 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
 			fmt.Fprintf(b, "      %s: ${%s:-${%s}}\n", v, scopedEnvName(m.ID, v), v)
 		}
 		if len(m.Auth.AcceptServiceTokens) > 0 {
-			fmt.Fprintf(b, "      PF_ACCEPT_SERVICE_TOKENS: %s\n", strings.Join(m.Auth.AcceptServiceTokens, ","))
+			joined := strings.Join(m.Auth.AcceptServiceTokens, ",")
+			if strings.Contains(joined, "*") {
+				joined = composeLiteral(joined)
+			}
+			fmt.Fprintf(b, "      PF_ACCEPT_SERVICE_TOKENS: %s\n", joined)
 		}
 		if m.Data.TablePrefix != "" { // specs/007：仅非空时注入
 			fmt.Fprintf(b, "      PF_TABLE_PREFIX: %s\n", m.Data.TablePrefix)

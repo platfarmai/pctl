@@ -55,9 +55,14 @@ func run(args []string) error {
 		return runList(root)
 	case "install":
 		if len(args) < 2 {
-			return fmt.Errorf("用法: pctl install <插件目录>")
+			return fmt.Errorf("用法: pctl install <插件目录 | OCI镜像引用>")
 		}
 		return runInstall(root, args[1])
+	case "reload":
+		if err := runSync(root); err != nil {
+			return err
+		}
+		return reloadGateway(root)
 	case "enable", "disable":
 		if len(args) < 2 {
 			return fmt.Errorf("用法: pctl %s <svc-id>", args[0])
@@ -106,9 +111,10 @@ func usageError() error {
   pctl sync                         清单 → kong.yml + compose 片段（含密钥自举）
   pctl check [--e2e]                清单校验（--e2e 附加运行容器内契约测试）
   pctl list                         平台服务总览
-  pctl install <插件目录>            安装第三方插件（开库开号+发凭据+契约测试闸门）
-  pctl market <search|info|install> 插件市场（git 索引 + digest 锁定安装）
-  pctl enable|disable <svc-id>      启停服务/插件（摘挂路由）
+  pctl install <目录 | 镜像>         热安装插件（支持本地目录或自包含 OCI 镜像直装）
+  pctl market <search|info|install> 插件市场（多源联邦索引 + digest 锁定热安装）
+  pctl enable|disable <svc-id>      零停机启停服务/插件（Kong 内存热摘挂路由）
+  pctl reload                       重新同步清单并零停机热重载网关路由
   pctl uninstall <svc-id> [--purge] 卸载（--purge 连数据一起删）
   pctl serve                      启动 Web 控制台（容器内运行，见 compose console 服务）
   pctl upgrade <svc-id> <新目录>     升级（卸载保数据 + 重装）
