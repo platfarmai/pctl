@@ -33,19 +33,30 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "new":
-		id, lang := "", "go" // 语言优先级：go > rust > py（ADR #17）
+		id, lang, outDir := "", "go", "" // 语言优先级：go > rust > py（ADR #17）
+		full := false
 		for i := 1; i < len(args); i++ {
-			if args[i] == "--lang" && i+1 < len(args) {
-				lang = args[i+1]
-				i++
-				continue
+			switch args[i] {
+			case "--lang":
+				if i+1 < len(args) {
+					lang = args[i+1]
+					i++
+				}
+			case "--full", "--with-ui":
+				full = true
+			case "--out":
+				if i+1 < len(args) {
+					outDir = args[i+1]
+					i++
+				}
+			default:
+				id = args[i]
 			}
-			id = args[i]
 		}
 		if id == "" {
-			return fmt.Errorf("用法: pctl new <svc-id> [--lang py]")
+			return fmt.Errorf("用法: pctl new <svc-id> [--lang go|rust|py|php] [--full] [--out <外部目录>]")
 		}
-		return runNew(root, id, lang)
+		return runNewOpts(root, id, lang, full, outDir)
 	case "sync":
 		return runSync(root)
 	case "check":
@@ -107,7 +118,7 @@ func run(args []string) error {
 func usageError() error {
 	return fmt.Errorf(`用法:
   pctl init [dir]                   空目录生成 .keys/ + gateway/kong.yml（拉镜像启动用）
-  pctl new <svc-id> [--lang go|rust|py|php]  从模板生成第一方服务骨架（默认 go）
+  pctl new <svc-id> [--lang go|rust|py|php] [--full] [--out <目录>]  生成服务/全栈插件骨架（--full 含 pform+Inertia+Vue3）
   pctl sync                         清单 → kong.yml + compose 片段（含密钥自举）
   pctl check [--e2e]                清单校验（--e2e 附加运行容器内契约测试）
   pctl list                         平台服务总览
