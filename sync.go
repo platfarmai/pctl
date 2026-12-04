@@ -71,44 +71,104 @@ func runSync(root string) error {
 	return nil
 }
 
-// stageSDK 把验签 SDK 放进各服务构建上下文（.dockerignore 排除，不进仓库）。
+// stageSDK 把平台 SDK 放进各服务构建上下文（.dockerignore 排除，不进仓库）。
 func stageSDK(root string, manifests []Manifest) error {
 	for _, m := range manifests {
 		if m.IsThirdParty() || m.Dir == "" {
 			continue
 		}
-		var src, dst string
 		switch m.Lang {
-		case "py":
-			src, dst = filepath.Join(root, "sdk", "py"), filepath.Join(m.Dir, "sdk")
-		case "php":
-			src, dst = filepath.Join(root, "sdk", "php"), filepath.Join(m.Dir, "sdk")
+		case "py", "php":
+			src := filepath.Join(root, "sdk", m.Lang)
+			dst := filepath.Join(m.Dir, "sdk")
+			if err := copyFlatDir(src, dst); err != nil {
+				return err
+			}
 		case "go":
-			src, dst = filepath.Join(root, "sdk", "go", "pfauth"), filepath.Join(m.Dir, "sdk", "pfauth")
-		default:
+			if err := stageGoSDKs(filepath.Join(root, "sdk", "go"), filepath.Join(m.Dir, "sdk")); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func copyFlatDir(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		return nil
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
 			continue
 		}
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
-		if err := os.MkdirAll(dst, 0o755); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(src)
+		raw, err := os.ReadFile(filepath.Join(src, e.Name()))
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+		if err := os.WriteFile(filepath.Join(dst, e.Name()), raw, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stageGoSDKs 遍历 sdk/go/* 子目录（pfauth、pform、pfinertia、metrics、otelx 等），
+// 将每个包的 .go（排除 *_test.go）、go.mod、go.sum 同步到 <serviceDir>/sdk/<pkgName>。
+func stageGoSDKs(goSDKRoot, serviceSDKDir string) error {
+	pkgs, err := os.ReadDir(goSDKRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, pkg := range pkgs {
+		if !pkg.IsDir() || strings.HasPrefix(pkg.Name(), ".") {
+			continue
+		}
+		pkgSrc := filepath.Join(goSDKRoot, pkg.Name())
+		pkgDst := filepath.Join(serviceSDKDir, pkg.Name())
+		if err := os.RemoveAll(pkgDst); err != nil {
+			return err
+		}
+		err := filepath.WalkDir(pkgSrc, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			raw, err := os.ReadFile(filepath.Join(src, e.Name()))
+			rel, err := filepath.Rel(pkgSrc, path)
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(dst, e.Name()), raw, 0o644); err != nil {
+			if rel == "." {
+				return os.MkdirAll(pkgDst, 0o755)
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return os.MkdirAll(filepath.Join(pkgDst, rel), 0o755)
+			}
+			name := d.Name()
+			isModFile := name == "go.mod" || name == "go.sum"
+			isGoSource := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+			if !isModFile && !isGoSource {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
 				return err
 			}
+			return os.WriteFile(filepath.Join(pkgDst, rel), raw, 0o644)
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil

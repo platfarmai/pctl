@@ -176,3 +176,44 @@ func TestLoadManifests_whenCustomServicesDir_thenFound(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestStageSDK_whenGoService_thenCopiesAllGoSDKPackagesWithoutTests(t *testing.T) {
+	root := t.TempDir()
+	for _, pkg := range []string{"pfauth", "pform", "pfinertia"} {
+		dir := filepath.Join(root, "sdk", "go", pkg)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module github.com/platfarmai/sdk/go/"+pkg+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "go.sum"), []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, pkg+".go"), []byte("package "+pkg+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, pkg+"_test.go"), []byte("package "+pkg+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svcDir := filepath.Join(root, "services", "svc-demo")
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageSDK(root, []Manifest{{ID: "svc-demo", Lang: "go", Dir: svcDir}}); err != nil {
+		t.Fatalf("stageSDK failed: %v", err)
+	}
+
+	for _, pkg := range []string{"pfauth", "pform", "pfinertia"} {
+		for _, wantFile := range []string{"go.mod", "go.sum", pkg + ".go"} {
+			if _, err := os.Stat(filepath.Join(svcDir, "sdk", pkg, wantFile)); err != nil {
+				t.Fatalf("missing staged file sdk/%s/%s: %v", pkg, wantFile, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(svcDir, "sdk", pkg, pkg+"_test.go")); err == nil {
+			t.Fatalf("unexpected *_test.go staged into sdk/%s", pkg)
+		}
+	}
+}
