@@ -196,10 +196,18 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, noProxy string) 
 	hasEgress := m.IsThirdParty() && len(m.Permissions.Egress) > 0
 	wantsOutboundProxy := !m.IsThirdParty() && (m.Runtime.OutboundProxy == "optional" || m.Runtime.OutboundProxy == "required")
 	needsIdentity := !m.IsThirdParty() || m.Permissions.NeedsIdentity
-	if len(m.Runtime.Env) > 0 || len(m.Auth.AcceptServiceTokens) > 0 || m.Data.TablePrefix != "" || hasEgress || wantsOutboundProxy || needsIdentity {
+	dbSchema := ""
+	if !m.IsThirdParty() {
+		dbSchema = m.SchemaName()
+	}
+	if len(m.Runtime.Env) > 0 || len(m.Auth.AcceptServiceTokens) > 0 || m.Data.TablePrefix != "" || dbSchema != "" || hasEgress || wantsOutboundProxy || needsIdentity {
 		b.WriteString("    environment:\n")
 		if needsIdentity {
 			b.WriteString("      JWT_EXTRA_PUB_DIR: /pf/jwt-extra\n")
+		}
+		if dbSchema != "" {
+			b.WriteString("      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}\n")
+			fmt.Fprintf(b, "      PF_DB_SCHEMA: %s\n", dbSchema)
 		}
 		if hasEgress { // specs/024：出网只能走白名单代理
 			fmt.Fprintf(b, "      HTTP_PROXY: http://egress-%s:3128\n", m.ID)
@@ -233,10 +241,8 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, noProxy string) 
 				fmt.Fprintf(b, "      %s: %s\n", v, composeLiteral(catalogJSON))
 				continue
 			}
-			// 服务专属变量优先，回落到同名全局变量。
-			// 否则每个服务的 DATABASE_URL 都指向 ${DATABASE_URL}，
-			// 改成插件库就会让 auth 连错库（auth 与插件本就该用不同数据库）。
-			fmt.Fprintf(b, "      %s: ${%s:-${%s}}\n", v, scopedEnvName(m.ID, v), v)
+			// 服务专属变量优先，未配置时静默置空并由服务内 pform.EnvDSN 自动回落到单库 PF_SHARED_DATABASE_URL + PF_DB_SCHEMA。
+			fmt.Fprintf(b, "      %s: ${%s:-${%s:-}}\n", v, scopedEnvName(m.ID, v), v)
 		}
 		if len(m.Auth.AcceptServiceTokens) > 0 {
 			joined := strings.Join(m.Auth.AcceptServiceTokens, ",")

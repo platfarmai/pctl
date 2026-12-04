@@ -195,7 +195,7 @@ func runInstall(root, pluginTarget string) error {
 	}
 
 	if m.IsThirdParty() {
-		if m.Data.Database != "" {
+		if m.Data.Database != "" || m.Data.Schema != "" {
 			if err := provisionPluginDB(root, m); err != nil {
 				return fmt.Errorf("插件库开号失败: %w", err)
 			}
@@ -215,7 +215,7 @@ func runInstall(root, pluginTarget string) error {
 	}
 	if m.IsThirdParty() {
 		hotAttachComposeNetwork(m.NetworkName(), "gateway")
-		if m.Data.Database != "" {
+		if m.Data.Database != "" || m.Data.Schema != "" {
 			hotAttachComposeNetwork(m.NetworkName(), "plugin-pg")
 		}
 	}
@@ -252,25 +252,29 @@ func hotAttachComposeNetwork(netShortName, service string) {
 	_ = exec.Command(containerCLI(), "network", "connect", fullNet, c.ID).Run()
 }
 
-// provisionPluginDB 在 plugin-pg 上开角色+库并收回 PUBLIC 连接权（附录 H.3 双层隔离的权限层）。
+// provisionPluginDB 在 plugin-pg 单库内创建独立角色与专属 Schema，并收回 PUBLIC 越权访问（单库多 Schema 权限硬隔离）。
 func provisionPluginDB(root string, m Manifest) error {
 	if err := composeUp(root, "--no-recreate", "--wait", "plugin-pg"); err != nil {
 		return err
 	}
-	role := m.Data.Database // 角色名 = 库名（pf_plugin_*）
+	role := m.SchemaName()
+	if role == "" {
+		role = m.Data.Database
+	}
 	pass := randomHex(16)
 	stmts := []string{
-		fmt.Sprintf(`CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE`, role, pass),
-		fmt.Sprintf(`CREATE DATABASE %s OWNER %s`, m.Data.Database, role),
-		fmt.Sprintf(`REVOKE CONNECT ON DATABASE %s FROM PUBLIC`, m.Data.Database),
-		fmt.Sprintf(`GRANT CONNECT ON DATABASE %s TO %s`, m.Data.Database, role),
+		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
+		fmt.Sprintf(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE; ELSE ALTER ROLE %s WITH LOGIN PASSWORD '%s'; END IF; END $$`, role, role, pass, role, pass),
+		fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s`, role, role),
+		fmt.Sprintf(`REVOKE ALL ON SCHEMA %s FROM PUBLIC`, role),
+		fmt.Sprintf(`GRANT ALL ON SCHEMA %s TO %s`, role, role),
 	}
 	for _, stmt := range stmts {
-		if err := composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-c", stmt); err != nil {
+		if err := composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-d", "postgres", "-c", stmt); err != nil {
 			return fmt.Errorf("执行 %q: %w", stmt, err)
 		}
 	}
-	url := fmt.Sprintf("postgres://%s:%s@plugin-pg:5432/%s", role, pass, m.Data.Database)
+	url := fmt.Sprintf("postgres://%s:%s@plugin-pg:5432/postgres?search_path=%s", role, pass, role)
 	return writePluginEnv(root, m.ID, map[string]string{"DATABASE_URL": url})
 }
 
@@ -354,20 +358,27 @@ func runUninstall(root, id string, purge bool) error {
 	_ = reloadGateway(root)
 	_ = dockerRun(root, "compose", "rm", "-f", "-s", id)
 
-	if purge && merr == nil && m.Data.Database != "" {
-		if dump, derr := composeExecCapture(root, "plugin-pg", "pg_dump", "-U", "postgres", m.Data.Database); derr == nil {
-			snapDir := filepath.Join(root, "backups")
-			_ = os.MkdirAll(snapDir, 0o700)
-			snap := filepath.Join(snapDir, fmt.Sprintf("%s-purge-%s.sql", id, time.Now().Format("20060102-150405")))
-			if os.WriteFile(snap, []byte(dump), 0o600) == nil {
-				fmt.Printf("已快照插件库 → %s\n", snap)
+	if purge && merr == nil && (m.Data.Database != "" || m.Data.Schema != "") {
+		schema := m.SchemaName()
+		if schema != "" {
+			if dump, derr := composeExecCapture(root, "plugin-pg", "pg_dump", "-U", "postgres", "-d", "postgres", "-n", schema); derr == nil {
+				snapDir := filepath.Join(root, "backups")
+				_ = os.MkdirAll(snapDir, 0o700)
+				snap := filepath.Join(snapDir, fmt.Sprintf("%s-purge-%s.sql", id, time.Now().Format("20060102-150405")))
+				if os.WriteFile(snap, []byte(dump), 0o600) == nil {
+					fmt.Printf("已快照插件 Schema → %s\n", snap)
+				}
+			}
+			for _, stmt := range []string{
+				fmt.Sprintf(`DROP SCHEMA IF EXISTS %s CASCADE`, schema),
+				fmt.Sprintf(`DROP ROLE IF EXISTS %s`, schema),
+			} {
+				_ = composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-d", "postgres", "-c", stmt)
 			}
 		}
-		for _, stmt := range []string{
-			fmt.Sprintf(`DROP DATABASE IF EXISTS %s`, m.Data.Database),
-			fmt.Sprintf(`DROP ROLE IF EXISTS %s`, m.Data.Database),
-		} {
-			_ = composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-c", stmt)
+		if m.Data.Database != "" {
+			_ = composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-c", fmt.Sprintf(`DROP DATABASE IF EXISTS %s`, m.Data.Database))
+			_ = composeExec(root, "plugin-pg", "psql", "-U", "postgres", "-c", fmt.Sprintf(`DROP ROLE IF EXISTS %s`, m.Data.Database))
 		}
 		_ = os.Remove(filepath.Join(root, ".env.plugins", id+".env"))
 	}

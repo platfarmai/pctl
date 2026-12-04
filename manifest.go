@@ -72,6 +72,7 @@ type Manifest struct {
 	} `yaml:"runtime"`
 	Data struct {
 		Database    string `yaml:"database"`
+		Schema      string `yaml:"schema"`       // 可选独立 Schema 名（默认自动由 id 派生，如 svc_oauth）
 		TablePrefix string `yaml:"table_prefix"` // 可选表前缀（specs/007）；空=不加，否则须 ^[a-z][a-z0-9_]*_$
 	} `yaml:"data"`
 	Roles struct { // ② 我定义什么角色给用户（specs/003；语义永远在服务代码）
@@ -174,6 +175,20 @@ func (m Manifest) NetworkName() string {
 		return "net-plugin-" + strings.TrimPrefix(m.ID, "svc-plugin-")
 	}
 	return "core-net"
+}
+
+var schemaNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// SchemaName 返回服务在单库多 Schema 模式下的独立 PostgreSQL Schema 名称。
+// 显式声明 data.schema 优先；否则若声明了 data.database，则由服务 ID 自动派生（如 svc-oauth → svc_oauth）。
+func (m Manifest) SchemaName() string {
+	if s := strings.TrimSpace(m.Data.Schema); s != "" {
+		return s
+	}
+	if strings.TrimSpace(m.Data.Database) != "" && strings.TrimSpace(m.ID) != "" {
+		return strings.NewReplacer("-", "_", ".", "_").Replace(strings.ToLower(strings.TrimSpace(m.ID)))
+	}
+	return ""
 }
 
 var reservedPrefixes = []string{"/auth", "/platform", "/internal", "/docs"}
@@ -319,8 +334,13 @@ func validateManifests(manifests []Manifest) error {
 		if m.Data.Database != "" && !strings.HasPrefix(m.Data.Database, "pf_") {
 			problems = append(problems, fmt.Sprintf("%s: data.database %q 必须以 pf_ 前缀命名", m.ID, m.Data.Database))
 		}
-		// specs/015：第一方声明自有库 ⇒ 必须携带迁移文件（启动时自应用，append-only）
-		if m.Data.Database != "" && !m.IsThirdParty() {
+		if s := strings.TrimSpace(m.Data.Schema); s != "" {
+			if s == "public" || !schemaNameRE.MatchString(s) {
+				problems = append(problems, fmt.Sprintf("%s: data.schema %q 非法（须小写字母开头 a-z0-9_，且不得占用 public）", m.ID, s))
+			}
+		}
+		// specs/015：第一方声明自有存储（schema 或 database）⇒ 必须携带迁移文件（启动时自应用，append-only）
+		if (m.Data.Database != "" || m.Data.Schema != "") && !m.IsThirdParty() {
 			matched, _ := filepath.Glob(filepath.Join(m.Dir, "migrations", "*.sql"))
 			if len(matched) == 0 {
 				problems = append(problems, fmt.Sprintf("%s: 声明了 data.database 但缺少 migrations/*.sql（specs/015）", m.ID))
