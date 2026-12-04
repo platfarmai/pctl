@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,10 +16,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 插件市场 M1+M2（specs/008 + 多源联邦与权限评级）：
-// 支持官方市场 + 企业私有市场多源聚合（PF_MARKET_REGISTRIES），强制 digest 锁定与权限分级展示。
+// 插件市场 M1+M2（specs/008 + 多源联邦 + 静态商城门户双源容灾 + 权限评级）：
+// 默认优先读取官方静态市场站 CDN（platfarmai.github.io/market-index，国内裸机可达），
+// 异常时无缝回退至 GitHub Raw（raw.githubusercontent.com/platfarmai/market-index/main）。
 
-const defaultMarketIndex = "https://raw.githubusercontent.com/platfarmai/market-index/main"
+const (
+	defaultMarketCDN = "https://platfarmai.github.io/market-index"
+	defaultMarketRaw = "https://raw.githubusercontent.com/platfarmai/market-index/main"
+	defaultMarketWeb = "https://platfarmai.github.io/market-index/"
+)
 
 type marketVersion struct {
 	Version   string   `yaml:"version" json:"version"`
@@ -35,26 +43,41 @@ type sigRef struct {
 }
 
 type marketEntry struct {
-	ID       string          `yaml:"id" json:"id"`
-	Title    string          `yaml:"title" json:"title"`
-	Desc     string          `yaml:"desc" json:"desc"`
-	Source   string          `yaml:"-" json:"source,omitempty"`
-	Versions []marketVersion `yaml:"versions" json:"versions"`
+	ID         string          `yaml:"id" json:"id"`
+	Title      string          `yaml:"title" json:"title"`
+	Desc       string          `yaml:"desc" json:"desc"`
+	Category   string          `yaml:"category" json:"category,omitempty"`
+	Tags       []string        `yaml:"tags" json:"tags,omitempty"`
+	Author     string          `yaml:"author" json:"author,omitempty"`
+	License    string          `yaml:"license" json:"license,omitempty"`
+	Repo       string          `yaml:"repo" json:"repo,omitempty"`
+	GitInstall string          `yaml:"git_install" json:"gitInstall,omitempty"`
+	Icon       string          `yaml:"icon" json:"icon,omitempty"`
+	Highlights []string        `yaml:"highlights" json:"highlights,omitempty"`
+	Source     string          `yaml:"-" json:"source,omitempty"`
+	Versions   []marketVersion `yaml:"versions" json:"versions"`
 }
 
 type marketCatalogItem struct {
-	ID             string `yaml:"id" json:"id"`
-	Title          string `yaml:"title" json:"title"`
-	Desc           string `yaml:"desc" json:"desc"`
-	Source         string `yaml:"-" json:"source"`
-	LatestVersion  string `yaml:"-" json:"latestVersion,omitempty"`
-	PermissionTier string `yaml:"-" json:"permissionTier,omitempty"`
-	Installed      bool   `yaml:"-" json:"installed"`
-	Enabled        bool   `yaml:"-" json:"enabled"`
+	ID             string   `yaml:"id" json:"id"`
+	Title          string   `yaml:"title" json:"title"`
+	Desc           string   `yaml:"desc" json:"desc"`
+	Category       string   `yaml:"category" json:"category,omitempty"`
+	Tags           []string `yaml:"tags" json:"tags,omitempty"`
+	Icon           string   `yaml:"icon" json:"icon,omitempty"`
+	Repo           string   `yaml:"repo" json:"repo,omitempty"`
+	GitInstall     string   `yaml:"git_install" json:"gitInstall,omitempty"`
+	Source         string   `yaml:"-" json:"source"`
+	PortalURL      string   `yaml:"-" json:"portalUrl,omitempty"`
+	LatestVersion  string   `yaml:"-" json:"latestVersion,omitempty"`
+	MountPath      string   `yaml:"-" json:"mountPath,omitempty"`
+	PermissionTier string   `yaml:"-" json:"permissionTier,omitempty"`
+	Installed      bool     `yaml:"-" json:"installed"`
+	Enabled        bool     `yaml:"-" json:"enabled"`
 }
 
 // marketIndexSources 返回按优先级排序的市场索引源列表：
-// PF_MARKET_REGISTRIES（逗号分隔多源联邦） > PF_MARKET_INDEX > 官方默认源。
+// PF_MARKET_REGISTRIES（逗号分隔多源联邦） > PF_MARKET_INDEX > 官方默认源（CDN 主 + Raw 备）。
 func marketIndexSources() []string {
 	if raw := strings.TrimSpace(os.Getenv("PF_MARKET_REGISTRIES")); raw != "" {
 		var out []string
@@ -74,7 +97,7 @@ func marketIndexBase() string {
 	if v := strings.TrimSpace(os.Getenv("PF_MARKET_INDEX")); v != "" {
 		return strings.TrimRight(v, "/")
 	}
-	return defaultMarketIndex
+	return defaultMarketCDN
 }
 
 // permissionTier 计算插件权限风险等级（green=零特权 / yellow=仅需身份 / orange=跨服务调用或外网出站）。
@@ -88,7 +111,30 @@ func permissionTier(m Manifest) string {
 	return "green"
 }
 
-// fetchIndexFile 读取索引下的一个相对路径，支持 file:// 与 http(s)。
+func marketHTTPClient() *http.Client {
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if raw := strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")); raw != "" {
+		if pu, err := url.Parse(raw); err == nil && pu.Hostname() != "" {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	}
+	return &http.Client{Timeout: 6 * time.Second, Transport: tr}
+}
+
+func fetchHTTPOnce(client *http.Client, fullURL string) ([]byte, error) {
+	resp, err := client.Get(fullURL)
+	if err != nil {
+		return nil, fmt.Errorf("fetch %s: %w", fullURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("fetch %s: HTTP %d", fullURL, resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+}
+
+// fetchIndexFile 读取索引下的一个相对路径，支持 file:// 与 http(s)；
+// 当使用官方默认 CDN 源失败时自动降级到 GitHub Raw 源。
 func fetchIndexFile(base, rel string) ([]byte, error) {
 	if strings.HasPrefix(base, "file://") {
 		p := strings.TrimPrefix(base, "file://")
@@ -97,17 +143,19 @@ func fetchIndexFile(base, rel string) ([]byte, error) {
 		}
 		return os.ReadFile(filepath.Join(filepath.FromSlash(p), filepath.FromSlash(rel)))
 	}
-	url := base + "/" + rel
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", url, err)
+	client := marketHTTPClient()
+	primary := strings.TrimRight(base, "/") + "/" + rel
+	data, err := fetchHTTPOnce(client, primary)
+	if err == nil {
+		return data, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("fetch %s: HTTP %d", url, resp.StatusCode)
+	if strings.TrimRight(base, "/") == defaultMarketCDN {
+		fallback := defaultMarketRaw + "/" + rel
+		if fbData, fbErr := fetchHTTPOnce(client, fallback); fbErr == nil {
+			return fbData, nil
+		}
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return nil, err
 }
 
 func loadMarketEntry(base, id string) (marketEntry, error) {
@@ -154,34 +202,44 @@ func listAllMarketCatalog() ([]marketCatalogItem, []string) {
 			continue
 		}
 		var catalog struct {
-			Plugins []struct {
-				ID    string `yaml:"id"`
-				Title string `yaml:"title"`
-				Desc  string `yaml:"desc"`
-			} `yaml:"plugins"`
+			Plugins []marketCatalogItem `yaml:"plugins"`
 		}
 		if err := yaml.Unmarshal(raw, &catalog); err != nil {
 			errs = append(errs, fmt.Sprintf("parse %s/catalog.yaml: %v", src, err))
 			continue
 		}
 		for _, p := range catalog.Plugins {
-			if seen[p.ID] {
+			if p.ID == "" || seen[p.ID] {
 				continue
 			}
 			seen[p.ID] = true
-			item := marketCatalogItem{
-				ID:     p.ID,
-				Title:  p.Title,
-				Desc:   p.Desc,
-				Source: src,
+			p.Source = src
+			if src == defaultMarketCDN || src == defaultMarketRaw {
+				p.PortalURL = defaultMarketWeb + "#plugin=" + p.ID
 			}
 			if entry, eerr := loadMarketEntry(src, p.ID); eerr == nil {
+				if p.Category == "" {
+					p.Category = entry.Category
+				}
+				if len(p.Tags) == 0 {
+					p.Tags = entry.Tags
+				}
+				if p.Repo == "" {
+					p.Repo = entry.Repo
+				}
+				if p.GitInstall == "" {
+					p.GitInstall = entry.GitInstall
+				}
+				if p.Icon == "" {
+					p.Icon = entry.Icon
+				}
 				if latest, verr := pickVersion(entry, ""); verr == nil {
-					item.LatestVersion = latest.Version
-					item.PermissionTier = permissionTier(latest.Manifest)
+					p.LatestVersion = latest.Version
+					p.MountPath = latest.Manifest.Mount.Path
+					p.PermissionTier = permissionTier(latest.Manifest)
 				}
 			}
-			items = append(items, item)
+			items = append(items, p)
 		}
 	}
 	return items, errs
@@ -210,6 +268,45 @@ func splitIDVer(arg string) (id, ver string) {
 		return arg[:i], arg[i+1:]
 	}
 	return arg, ""
+}
+
+// normalizeThirdPartyManifest 将任意插件清单归一化为沙箱隔离的 third-party 清单。
+func normalizeThirdPartyManifest(m *Manifest, id string) {
+	if id != "" {
+		m.ID = id
+	}
+	m.Trust = "third-party"
+	// third-party 插件出网统一经 permissions.egress -> Squid 隔离网关（自动级联 PF_OUTBOUND_PROXY），
+	// 不允许挂载第一方内部直连代理网络或 extra_networks。
+	m.Runtime.OutboundProxy = ""
+	m.Runtime.ExtraNetworks = nil
+}
+
+// resolveTagDigest 拉取带 tag 的 OCI 镜像并提取真实 RepoDigests sha256。
+func resolveTagDigest(imageWithTag string) (string, error) {
+	cli := containerCLI()
+	pullCmd := exec.Command(cli, "pull", imageWithTag)
+	pullCmd.Stdout = os.Stdout
+	pullCmd.Stderr = os.Stderr
+	if err := pullCmd.Run(); err != nil {
+		return "", fmt.Errorf("拉取镜像 %s 失败: %w", imageWithTag, err)
+	}
+	out, err := exec.Command(cli, "image", "inspect", imageWithTag).Output()
+	if err != nil {
+		return "", fmt.Errorf("读取镜像摘要失败: %w", err)
+	}
+	var inspected []struct {
+		RepoDigests []string `json:"RepoDigests"`
+	}
+	if err := json.Unmarshal(out, &inspected); err != nil || len(inspected) == 0 {
+		return "", fmt.Errorf("解析镜像摘要失败: %w", err)
+	}
+	for _, rd := range inspected[0].RepoDigests {
+		if _, dig, ok := strings.Cut(rd, "@"); ok && strings.HasPrefix(dig, "sha256:") {
+			return dig, nil
+		}
+	}
+	return "", fmt.Errorf("镜像 %s 未包含可用 sha256 RepoDigest", imageWithTag)
 }
 
 func runMarket(root string, args []string) error {
@@ -255,13 +352,18 @@ func marketSearch(q string) error {
 		return fmt.Errorf("读取市场目录失败: %s", strings.Join(errs, "; "))
 	}
 	ql := strings.ToLower(q)
-	fmt.Printf("%-24s %-12s %-10s %-20s %s\n", "ID", "LATEST", "PERM", "TITLE", "DESC")
+	fmt.Printf("%-20s %-10s %-8s %-14s %-20s %s\n", "ID", "LATEST", "PERM", "CATEGORY", "TITLE", "DESC")
 	for _, p := range items {
-		hay := strings.ToLower(p.ID + " " + p.Title + " " + p.Desc)
+		hay := strings.ToLower(p.ID + " " + p.Title + " " + p.Desc + " " + p.Category + " " + strings.Join(p.Tags, " "))
 		if ql == "" || strings.Contains(hay, ql) {
-			fmt.Printf("%-24s %-12s %-10s %-20s %s\n", p.ID, p.LatestVersion, p.PermissionTier, p.Title, p.Desc)
+			cat := p.Category
+			if cat == "" {
+				cat = "-"
+			}
+			fmt.Printf("%-20s %-10s %-8s %-14s %-20s %s\n", p.ID, p.LatestVersion, p.PermissionTier, cat, p.Title, p.Desc)
 		}
 	}
+	fmt.Printf("\n🌐 在线市场展厅: %s\n", defaultMarketWeb)
 	return nil
 }
 
@@ -270,13 +372,27 @@ func marketInfo(id, ver string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s — %s (源: %s)\n%s\n\n", e.ID, e.Title, e.Source, e.Desc)
+	fmt.Printf("%s — %s (源: %s)\n%s\n", e.ID, e.Title, e.Source, e.Desc)
+	if e.Category != "" || len(e.Tags) > 0 {
+		fmt.Printf("分类: %s | 标签: %s\n", e.Category, strings.Join(e.Tags, ", "))
+	}
+	if e.Repo != "" {
+		fmt.Printf("源码仓: %s\n", e.Repo)
+	}
+	if e.GitInstall != "" {
+		fmt.Printf("源码构建安装: %s\n", e.GitInstall)
+	}
+	fmt.Println()
 	for _, v := range e.Versions {
 		if ver != "" && v.Version != ver {
 			continue
 		}
-		fmt.Printf("版本 %s (%s) [权限评级: %s]\n  镜像: %s@%s\n",
-			v.Version, v.Published, permissionTier(v.Manifest), v.Image, v.Digest)
+		ref := v.Image + "@" + v.Digest
+		if v.Digest == "auto" {
+			ref = v.Image + ":" + v.Version + " (安装时自动锁定 sha256)"
+		}
+		fmt.Printf("版本 %s (%s) [权限评级: %s]\n  镜像: %s\n  挂载: %s\n",
+			v.Version, v.Published, permissionTier(v.Manifest), ref, v.Manifest.Mount.Path)
 		if len(v.Manifest.Permissions.Calls) > 0 {
 			fmt.Printf("  权限-调用: %s\n", strings.Join(v.Manifest.Permissions.Calls, ", "))
 		}
@@ -304,14 +420,43 @@ func marketInstall(root, id, ver string, dryRun bool) error {
 	}
 
 	m := v.Manifest
-	m.ID = id
-	m.Trust = "third-party"
+	normalizeThirdPartyManifest(&m, id)
 	m.Source.Type = "image"
-	m.Source.Image = v.Image
-	m.Source.Digest = v.Digest
 
-	fmt.Printf("即将安装 %s@%s [权限评级: %s]\n  镜像: %s@%s\n",
-		id, v.Version, permissionTier(m), v.Image, v.Digest)
+	imageBase := v.Image
+	resolvedDigest := v.Digest
+	if v.Digest == "auto" || strings.HasPrefix(v.Digest, "sha256:PLACEHOLDER") {
+		taggedImg := imageBase
+		if !strings.Contains(taggedImg, ":") {
+			taggedImg = imageBase + ":" + v.Version
+		}
+		if dryRun {
+			m.Source.Image = taggedImg
+			m.Source.Digest = ""
+		} else {
+			fmt.Printf("正在从注册表拉取 %s 并锁定真实 sha256 摘要...\n", taggedImg)
+			dig, rerr := resolveTagDigest(taggedImg)
+			if rerr != nil {
+				if e.GitInstall != "" {
+					return fmt.Errorf("%w\n💡 提示：也可直接使用源码构建安装：%s", rerr, e.GitInstall)
+				}
+				return rerr
+			}
+			resolvedDigest = dig
+			m.Source.Image = imageBase
+			m.Source.Digest = resolvedDigest
+		}
+	} else {
+		m.Source.Image = imageBase
+		m.Source.Digest = resolvedDigest
+	}
+
+	displayRef := m.Source.Image
+	if m.Source.Digest != "" {
+		displayRef = m.Source.Image + "@" + m.Source.Digest
+	}
+	fmt.Printf("即将安装 %s@%s [权限评级: %s]\n  镜像: %s\n",
+		id, v.Version, permissionTier(m), displayRef)
 	if len(m.Permissions.Calls) > 0 {
 		fmt.Printf("  申请权限（calls）: %s\n", strings.Join(m.Permissions.Calls, ", "))
 	}
@@ -319,8 +464,8 @@ func marketInstall(root, id, ver string, dryRun bool) error {
 		fmt.Printf("  申请出网（egress）: %s\n", strings.Join(m.Permissions.Egress, ", "))
 	}
 
-	if !dryRun {
-		if err := verifySignature(v.Image+"@"+v.Digest, v.Signature); err != nil {
+	if !dryRun && m.Source.Digest != "" {
+		if err := verifySignature(m.Source.Image+"@"+m.Source.Digest, v.Signature); err != nil {
 			return err
 		}
 	}

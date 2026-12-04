@@ -121,6 +121,9 @@ func stageFromOCIImage(imageRef string) (string, func(), error) {
 	if m.Trust == "" {
 		m.Trust = "third-party"
 	}
+	if m.IsThirdParty() {
+		normalizeThirdPartyManifest(&m, m.ID)
+	}
 	m.Source.Type = "image"
 	baseImg := imageRef
 	if idx := strings.Index(imageRef, "@sha256:"); idx > 0 {
