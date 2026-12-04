@@ -259,3 +259,52 @@ func TestPermissionTierAndMarketSources(t *testing.T) {
 		t.Fatalf("unexpected marketIndexSources: %+v", srcs)
 	}
 }
+
+func TestOutboundProxyComposeInjectionAndSquidCachePeer(t *testing.T) {
+	var ai, demo, plugin Manifest
+	ai.ID = "svc-ai"
+	ai.Mount.Path = "/api/ai"
+	ai.Runtime.Port = 8080
+	ai.Runtime.OutboundProxy = "optional"
+	ai.Runtime.ExtraNetworks = []string{"ai-worker-net"}
+
+	demo.ID = "svc-demo"
+	demo.Mount.Path = "/api/demo"
+	demo.Runtime.Port = 8080
+
+	plugin.ID = "svc-plugin-rss"
+	plugin.Trust = "third-party"
+	plugin.Source.Image = "ghcr.io/org/rss:1.0"
+	plugin.Mount.Path = "/api/rss"
+	plugin.Runtime.Port = 8080
+	plugin.Permissions.Egress = []string{".openai.com"}
+
+	compose := renderServicesCompose([]Manifest{ai, demo, plugin}, false)
+	for _, want := range []string{
+		"PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}",
+		"HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}",
+		"NO_PROXY: localhost,127.0.0.1,::1,host.docker.internal,gateway,auth,console,postgres,plugin-pg,redis,minio,loki,promtail,prometheus,grafana,outbound-proxy,ai-cli-worker,.internal,.local,svc-ai,svc-demo,svc-plugin-rss",
+		"- proxy-net",
+		"- ai-worker-net",
+	} {
+		if !strings.Contains(compose, want) {
+			t.Fatalf("compose missing %q:\n%s", want, compose)
+		}
+	}
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "gateway"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PF_OUTBOUND_PROXY", "http://outbound-proxy:7897")
+	if err := writeEgressConfs(root, []Manifest{plugin}); err != nil {
+		t.Fatalf("writeEgressConfs: %v", err)
+	}
+	conf, err := os.ReadFile(filepath.Join(root, "gateway", "egress-svc-plugin-rss.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(conf), "cache_peer outbound-proxy parent 7897 0 no-query default") {
+		t.Fatalf("squid conf missing cache_peer chaining:\n%s", string(conf))
+	}
+}

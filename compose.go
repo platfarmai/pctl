@@ -37,8 +37,9 @@ func renderServicesCompose(manifests []Manifest, servicesOnly bool) string {
 	}
 	hasEgress := false
 	catalog := scopeCatalogJSON(manifests)
+	noProxy := synthesizedNoProxy(manifests)
 	for _, m := range manifests {
-		renderService(&b, m, catalog)
+		renderService(&b, m, catalog, noProxy)
 		if m.IsThirdParty() && len(m.Permissions.Egress) > 0 {
 			renderEgressProxy(&b, m)
 			hasEgress = true
@@ -150,7 +151,30 @@ func composeLiteral(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
+// synthesizedNoProxy 自动合成全平台内网直连白名单，杜绝声明 outbound_proxy 的服务把内网调用发往代理。
+func synthesizedNoProxy(manifests []Manifest) string {
+	hosts := []string{
+		"localhost", "127.0.0.1", "::1", "host.docker.internal",
+		"gateway", "auth", "console", "postgres", "plugin-pg", "redis", "minio",
+		"loki", "promtail", "prometheus", "grafana", "outbound-proxy", "ai-cli-worker",
+		".internal", ".local",
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range hosts {
+		seen[h] = true
+		out = append(out, h)
+	}
+	for _, m := range manifests {
+		if m.ID != "" && !seen[m.ID] {
+			seen[m.ID] = true
+			out = append(out, m.ID)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func renderService(b *strings.Builder, m Manifest, catalogJSON, noProxy string) {
 	fmt.Fprintf(b, "  %s:\n", m.ID)
 	if m.IsThirdParty() {
 		image := m.Source.Image
@@ -170,8 +194,9 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
 		fmt.Fprintf(b, "    build: %s\n", buildContext(m))
 	}
 	hasEgress := m.IsThirdParty() && len(m.Permissions.Egress) > 0
+	wantsOutboundProxy := !m.IsThirdParty() && (m.Runtime.OutboundProxy == "optional" || m.Runtime.OutboundProxy == "required")
 	needsIdentity := !m.IsThirdParty() || m.Permissions.NeedsIdentity
-	if len(m.Runtime.Env) > 0 || len(m.Auth.AcceptServiceTokens) > 0 || m.Data.TablePrefix != "" || hasEgress || needsIdentity {
+	if len(m.Runtime.Env) > 0 || len(m.Auth.AcceptServiceTokens) > 0 || m.Data.TablePrefix != "" || hasEgress || wantsOutboundProxy || needsIdentity {
 		b.WriteString("    environment:\n")
 		if needsIdentity {
 			b.WriteString("      JWT_EXTRA_PUB_DIR: /pf/jwt-extra\n")
@@ -183,6 +208,17 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
 			fmt.Fprintf(b, "      https_proxy: http://egress-%s:3128\n", m.ID)
 			b.WriteString("      NO_PROXY: gateway,plugin-pg,localhost,127.0.0.1\n")
 			b.WriteString("      no_proxy: gateway,plugin-pg,localhost,127.0.0.1\n")
+		}
+		if wantsOutboundProxy {
+			b.WriteString("      PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      HTTP_PROXY: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      HTTPS_PROXY: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      ALL_PROXY: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      http_proxy: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      https_proxy: ${PF_OUTBOUND_PROXY:-}\n")
+			b.WriteString("      all_proxy: ${PF_OUTBOUND_PROXY:-}\n")
+			fmt.Fprintf(b, "      NO_PROXY: %s\n", noProxy)
+			fmt.Fprintf(b, "      no_proxy: %s\n", noProxy)
 		}
 		for _, v := range m.Runtime.Env {
 			if v == "PF_REDIS_URL" {
@@ -218,6 +254,9 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
 		b.WriteString("    volumes:\n      - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro\n")
 		b.WriteString("      - ./.keys/jwks-extra:/pf/jwt-extra:ro\n")
 	}
+	if wantsOutboundProxy {
+		b.WriteString("    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n")
+	}
 	drain := m.Runtime.DrainSeconds
 	if drain <= 0 {
 		drain = 25
@@ -228,7 +267,17 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON string) {
 	}
 	fmt.Fprintf(b, "    stop_grace_period: %ds\n", drain+5)
 	renderHealthcheck(b, m, port)
-	b.WriteString("    networks:\n" + netList([]string{m.NetworkName()}))
+	nets := []string{m.NetworkName()}
+	if wantsOutboundProxy {
+		nets = append(nets, "proxy-net")
+	}
+	for _, en := range m.Runtime.ExtraNetworks {
+		en = strings.TrimSpace(en)
+		if en != "" && en != m.NetworkName() && !(wantsOutboundProxy && en == "proxy-net") {
+			nets = append(nets, en)
+		}
+	}
+	b.WriteString("    networks:\n" + netList(nets))
 }
 
 // composeServicesOnly 判断是否只输出服务定义。
@@ -293,7 +342,8 @@ func renderEgressProxy(b *strings.Builder, m Manifest) {
 	fmt.Fprintf(b, "  egress-%s:\n", m.ID)
 	b.WriteString("    image: ubuntu/squid:latest\n")
 	fmt.Fprintf(b, "    volumes:\n      - ./gateway/egress-%s.conf:/etc/squid/squid.conf:ro\n", m.ID)
-	b.WriteString("    networks:\n" + netList([]string{m.NetworkName(), "egress-net"}))
+	b.WriteString("    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n")
+	b.WriteString("    networks:\n" + netList([]string{m.NetworkName(), "egress-net", "proxy-net"}))
 }
 
 func redisDepends() string {

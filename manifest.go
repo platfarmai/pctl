@@ -64,9 +64,11 @@ type Manifest struct {
 		Port   int    `yaml:"port"`
 		Health string `yaml:"health"`
 		// Healthcheck 探活方式：""/pid（默认，任何镜像可用）| http（需镜像自带 wget）| none
-		Healthcheck  string   `yaml:"healthcheck"`
-		DrainSeconds int      `yaml:"drain_seconds"` // SIGTERM 优雅上限，默认 25（specs/005）
-		Env          []string `yaml:"env"`
+		Healthcheck   string   `yaml:"healthcheck"`
+		DrainSeconds  int      `yaml:"drain_seconds"` // SIGTERM 优雅上限，默认 25（specs/005）
+		OutboundProxy string   `yaml:"outbound_proxy"` // "" | optional | required（第一方服务按需接入统一出网代理）
+		ExtraNetworks []string `yaml:"extra_networks"` // 第一方服务受控附加网络（如 ai-worker-net）
+		Env           []string `yaml:"env"`
 	} `yaml:"runtime"`
 	Data struct {
 		Database    string `yaml:"database"`
@@ -324,7 +326,13 @@ func validateManifests(manifests []Manifest) error {
 				problems = append(problems, fmt.Sprintf("%s: 声明了 data.database 但缺少 migrations/*.sql（specs/015）", m.ID))
 			}
 		}
+		if op := strings.TrimSpace(m.Runtime.OutboundProxy); op != "" && op != "optional" && op != "required" {
+			problems = append(problems, fmt.Sprintf("%s: runtime.outbound_proxy %q 非法（仅支持 optional 或 required）", m.ID, op))
+		}
 		if m.IsThirdParty() {
+			if m.Runtime.OutboundProxy != "" || len(m.Runtime.ExtraNetworks) > 0 {
+				problems = append(problems, fmt.Sprintf("%s: trust=third-party 禁止声明 runtime.outbound_proxy / extra_networks（出网请用 permissions.egress）", m.ID))
+			}
 			if m.Source.Image == "" {
 				problems = append(problems, fmt.Sprintf("%s: trust=third-party 必须提供 source.image", m.ID))
 			}

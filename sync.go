@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -247,6 +248,16 @@ func writeEgressConfs(root string, manifests []Manifest) error {
 			b.WriteString("acl allowed dstdomain " + d + "\n")
 		}
 		b.WriteString("http_access allow allowed\nhttp_access deny all\n")
+		// 若平台配置了统一出网代理 PF_OUTBOUND_PROXY（http://host:port），先由 Squid 强校验域名白名单，放行后再级联转发至上游代理
+		if rawProxy := strings.TrimSpace(envFromRoot(root, "PF_OUTBOUND_PROXY")); rawProxy != "" {
+			if u, err := url.Parse(rawProxy); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+				port := u.Port()
+				if port == "" {
+					port = "7897"
+				}
+				fmt.Fprintf(&b, "cache_peer %s parent %s 0 no-query default\nnever_direct allow all\n", u.Hostname(), port)
+			}
+		}
 		path := filepath.Join(root, "gateway", "egress-"+m.ID+".conf")
 		if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", path, err)
