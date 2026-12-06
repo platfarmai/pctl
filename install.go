@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -168,7 +169,7 @@ func runInstall(root, pluginTarget string) error {
 		pluginDir = staged
 	}
 
-	m, err := loadManifestFile(filepath.Join(pluginDir, "plugin.yaml"))
+	m, err := loadPluginOrServiceManifest(pluginDir)
 	if err != nil {
 		return err
 	}
@@ -215,7 +216,7 @@ func runInstall(root, pluginTarget string) error {
 	}
 	if m.IsThirdParty() {
 		hotAttachComposeNetwork(m.NetworkName(), "gateway")
-		if m.Data.Database != "" || m.Data.Schema != "" {
+		if (m.Data.Database != "" || m.Data.Schema != "") && !usesExternalPluginDB(root) {
 			hotAttachComposeNetwork(m.NetworkName(), "plugin-pg")
 		}
 	}
@@ -252,14 +253,60 @@ func hotAttachComposeNetwork(netShortName, service string) {
 	_ = exec.Command(containerCLI(), "network", "connect", fullNet, c.ID).Run()
 }
 
-// provisionPluginDB 在 plugin-pg 单库内创建独立角色与专属 Schema，并收回 PUBLIC 越权访问（单库多 Schema 权限硬隔离）。
-func provisionPluginDB(root string, m Manifest) error {
-	if err := composeUp(root, "--no-recreate", "--wait", "plugin-pg"); err != nil {
-		return err
+func loadPluginOrServiceManifest(dir string) (Manifest, error) {
+	pPath := filepath.Join(dir, "plugin.yaml")
+	if _, err := os.Stat(pPath); err == nil {
+		return loadManifestFile(pPath)
 	}
+	sPath := filepath.Join(dir, "service.yaml")
+	if _, err := os.Stat(sPath); err == nil {
+		return loadManifestFile(sPath)
+	}
+	return loadManifestFile(pPath)
+}
+
+func usesExternalPluginDB(root string) bool {
+	if strings.TrimSpace(envFromRoot(root, "PLUGIN_DATABASE_URL")) != "" {
+		return true
+	}
+	return composeServicesOnly(root) && strings.TrimSpace(envFromRoot(root, "DATABASE_URL")) != ""
+}
+
+func appendSearchPathParam(dsn, schema string) string {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" || schema == "" {
+		return dsn
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return dsn
+	}
+	q := u.Query()
+	if q.Get("search_path") == "" {
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+// provisionPluginDB 在 plugin-pg 单库（或 Path B 外部 PLUGIN_DATABASE_URL / DATABASE_URL）内创建隔离 Schema。
+func provisionPluginDB(root string, m Manifest) error {
 	role := m.SchemaName()
 	if role == "" {
 		role = m.Data.Database
+	}
+	if usesExternalPluginDB(root) {
+		extDSN := strings.TrimSpace(envFromRoot(root, "PLUGIN_DATABASE_URL"))
+		if extDSN == "" {
+			extDSN = strings.TrimSpace(envFromRoot(root, "DATABASE_URL"))
+		}
+		return writePluginEnv(root, m.ID, map[string]string{
+			"DATABASE_URL": appendSearchPathParam(extDSN, role),
+			"PF_DB_SCHEMA": role,
+		})
+	}
+	if err := composeUp(root, "--no-recreate", "--wait", "plugin-pg"); err != nil {
+		return err
 	}
 	pass := randomHex(16)
 	stmts := []string{
@@ -347,7 +394,7 @@ func runUninstall(root, id string, purge bool) error {
 	if _, err := os.Stat(dir); err != nil {
 		return fmt.Errorf("服务 %s 不存在", id)
 	}
-	m, merr := loadManifestFile(filepath.Join(dir, "plugin.yaml"))
+	m, merr := loadPluginOrServiceManifest(dir)
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
@@ -358,7 +405,7 @@ func runUninstall(root, id string, purge bool) error {
 	_ = reloadGateway(root)
 	_ = dockerRun(root, "compose", "rm", "-f", "-s", id)
 
-	if purge && merr == nil && (m.Data.Database != "" || m.Data.Schema != "") {
+	if purge && merr == nil && (m.Data.Database != "" || m.Data.Schema != "") && !usesExternalPluginDB(root) {
 		schema := m.SchemaName()
 		if schema != "" {
 			if dump, derr := composeExecCapture(root, "plugin-pg", "pg_dump", "-U", "postgres", "-d", "postgres", "-n", schema); derr == nil {
