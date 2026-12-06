@@ -82,8 +82,9 @@ type Manifest struct {
 	Exposes struct { // ③ 我暴露什么 scope 给其它服务（calls 的校验目标）
 		Scopes []NamedDecl `yaml:"scopes"`
 	} `yaml:"exposes"`
-	OpenAPI []OpenRoute `yaml:"open_api"` // 开放平台路由→scope 映射（specs/009）
-		Docs struct { // 可选：服务自己的 OpenAPI 文档地址，聚合进网关 /docs
+	OpenAPI  []OpenRoute   `yaml:"open_api"`  // 开放平台路由→scope 映射（specs/009）
+	MCPTools []MCPToolDecl `yaml:"mcp_tools"` // Agent Mesh / MCP 工具契约声明（零 Sidecar 自动汇聚）
+	Docs     struct {      // 可选：服务自己的 OpenAPI 文档地址，聚合进网关 /docs
 			OpenAPI string `yaml:"openapi"`
 		} `yaml:"docs"`
 		AdminUI struct { // 可嵌入的管理后台入口（specs/006）
@@ -111,6 +112,32 @@ type NamedDecl struct {
 type OpenRoute struct {
 	Route string `yaml:"route"`
 	Scope string `yaml:"scope"`
+}
+
+// MCPToolDecl Agent Mesh 工具声明：允许服务或插件向 svc-mesh / MCP 客户端自描述可调用能力与高危审批要求。
+type MCPToolDecl struct {
+	Name             string         `yaml:"name" json:"name"`
+	Desc             string         `yaml:"desc" json:"desc"`
+	Route            string         `yaml:"route" json:"route"`
+	Scope            string         `yaml:"scope" json:"scope"`
+	ApprovalRequired bool           `yaml:"approval_required" json:"approvalRequired"`
+	InputSchema      map[string]any `yaml:"input_schema,omitempty" json:"inputSchema,omitempty"`
+}
+
+func (t MCPToolDecl) Method() string {
+	f := strings.Fields(t.Route)
+	if len(f) == 2 {
+		return strings.ToUpper(f[0])
+	}
+	return "POST"
+}
+
+func (t MCPToolDecl) Path() string {
+	f := strings.Fields(t.Route)
+	if len(f) == 0 {
+		return ""
+	}
+	return f[len(f)-1]
 }
 
 // Method 返回 route 的 HTTP 方法（默认 GET）。
@@ -264,6 +291,8 @@ func validateManifests(manifests []Manifest) error {
 	var problems []string
 	seenID := map[string]bool{}
 	seenPath := map[string]string{}
+	seenTool := map[string]string{}
+	toolNameRE := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{1,63}$`)
 	websiteOwner := ""
 
 	for _, m := range manifests {
@@ -348,6 +377,21 @@ func validateManifests(manifests []Manifest) error {
 		}
 		if op := strings.TrimSpace(m.Runtime.OutboundProxy); op != "" && op != "optional" && op != "required" {
 			problems = append(problems, fmt.Sprintf("%s: runtime.outbound_proxy %q 非法（仅支持 optional 或 required）", m.ID, op))
+		}
+		for _, tool := range m.MCPTools {
+			tName := strings.TrimSpace(tool.Name)
+			tPath := tool.Path()
+			switch {
+			case !toolNameRE.MatchString(tName):
+				problems = append(problems, fmt.Sprintf("%s: mcp_tools.name %q 非法（须字母开头 2..64 位字母数字_.-）", m.ID, tName))
+			case seenTool[tName] != "":
+				problems = append(problems, fmt.Sprintf("%s: mcp_tools.name %q 与 %s 重复", m.ID, tName, seenTool[tName]))
+			default:
+				seenTool[tName] = m.ID
+			}
+			if tPath == "" || (!m.Mount.Website && !strings.HasPrefix(tPath, m.Mount.Path)) {
+				problems = append(problems, fmt.Sprintf("%s: mcp_tools[%s].route %q 路径必须位于 %s 下", m.ID, tName, tool.Route, m.Mount.Path))
+			}
 		}
 		if m.IsThirdParty() {
 			if m.Runtime.OutboundProxy != "" || len(m.Runtime.ExtraNetworks) > 0 {

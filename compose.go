@@ -37,9 +37,10 @@ func renderServicesCompose(manifests []Manifest, servicesOnly bool) string {
 	}
 	hasEgress := false
 	catalog := scopeCatalogJSON(manifests)
+	mcpCat := mcpCatalogJSON(manifests)
 	noProxy := synthesizedNoProxy(manifests)
 	for _, m := range manifests {
-		renderService(&b, m, catalog, noProxy)
+		renderService(&b, m, catalog, mcpCat, noProxy)
 		if m.IsThirdParty() && len(m.Permissions.Egress) > 0 {
 			renderEgressProxy(&b, m)
 			hasEgress = true
@@ -146,6 +147,94 @@ func scopeCatalogJSON(manifests []Manifest) string {
 	return string(raw)
 }
 
+type mcpCatalogEntry struct {
+	Name             string         `json:"name"`
+	Service          string         `json:"service"`
+	Desc             string         `json:"desc"`
+	Method           string         `json:"method"`
+	Path             string         `json:"path"`
+	Scope            string         `json:"scope"`
+	ApprovalRequired bool           `json:"approvalRequired"`
+	InputSchema      map[string]any `json:"inputSchema,omitempty"`
+}
+
+var nonToolIdentRE = regexp.MustCompile(`[^a-zA-Z0-9_]+`)
+
+// mcpCatalog 自动汇聚全平台所有启用服务的显式 mcp_tools，并为未显式声明但暴露了 open_api 的路由自动合成受控 MCP 工具。
+func mcpCatalog(manifests []Manifest) []mcpCatalogEntry {
+	out := []mcpCatalogEntry{}
+	seenName := map[string]bool{}
+	seenRoute := map[string]bool{}
+
+	qualifyScope := func(svcID, sc string) string {
+		sc = strings.TrimSpace(sc)
+		if sc == "" || strings.Contains(sc, ":") {
+			return sc
+		}
+		return svcID + ":" + sc
+	}
+
+	for _, m := range manifests {
+		scopeDesc := map[string]string{}
+		for _, s := range m.Exposes.Scopes {
+			scopeDesc[s.Name] = s.Desc
+		}
+		for _, t := range m.MCPTools {
+			key := m.ID + ":" + t.Method() + " " + t.Path()
+			seenRoute[key] = true
+			seenName[t.Name] = true
+			desc := strings.TrimSpace(t.Desc)
+			if desc == "" {
+				desc = scopeDesc[t.Scope]
+			}
+			out = append(out, mcpCatalogEntry{
+				Name:             t.Name,
+				Service:          m.ID,
+				Desc:             desc,
+				Method:           t.Method(),
+				Path:             t.Path(),
+				Scope:            qualifyScope(m.ID, t.Scope),
+				ApprovalRequired: t.ApprovalRequired,
+				InputSchema:      t.InputSchema,
+			})
+		}
+		for _, o := range m.OpenAPI {
+			key := m.ID + ":" + o.Method() + " " + o.Path()
+			if seenRoute[key] || strings.Contains(o.Path(), "*") {
+				continue
+			}
+			rawTail := strings.TrimPrefix(o.Path(), m.Mount.Path)
+			clean := strings.Trim(nonToolIdentRE.ReplaceAllString(m.ID+"_"+strings.ToLower(o.Method())+"_"+rawTail, "_"), "_")
+			if clean == "" || seenName[clean] {
+				continue
+			}
+			seenName[clean] = true
+			desc := scopeDesc[o.Scope]
+			if desc == "" {
+				desc = fmt.Sprintf("%s %s (%s)", o.Method(), o.Path(), m.ID)
+			}
+			out = append(out, mcpCatalogEntry{
+				Name:             clean,
+				Service:          m.ID,
+				Desc:             desc,
+				Method:           o.Method(),
+				Path:             o.Path(),
+				Scope:            qualifyScope(m.ID, o.Scope),
+				ApprovalRequired: o.Method() == "DELETE",
+			})
+		}
+	}
+	return out
+}
+
+func mcpCatalogJSON(manifests []Manifest) string {
+	raw, err := json.Marshal(mcpCatalog(manifests))
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
 // composeLiteral 把任意字符串写成 compose 里的 YAML 单引号标量：
 // `'` 写成 `''`；`$` 写成 `$$`，否则 compose 会把它当变量插值。
 func composeLiteral(s string) string {
@@ -176,7 +265,7 @@ func synthesizedNoProxy(manifests []Manifest) string {
 	return strings.Join(out, ",")
 }
 
-func renderService(b *strings.Builder, m Manifest, catalogJSON, noProxy string) {
+func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONStr, noProxy string) {
 	fmt.Fprintf(b, "  %s:\n", m.ID)
 	if m.IsThirdParty() {
 		image := m.Source.Image
@@ -241,6 +330,10 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, noProxy string) 
 			}
 			if v == "PF_SCOPE_CATALOG" { // 开放 scope 目录由清单生成，不从 .env 取（svc-openapi 用它渲染授权勾选项）
 				fmt.Fprintf(b, "      %s: %s\n", v, composeLiteral(catalogJSON))
+				continue
+			}
+			if v == "PF_MCP_CATALOG" { // Agent Mesh 全局受控 MCP 工具目录由各服务清单自动汇聚生成
+				fmt.Fprintf(b, "      %s: %s\n", v, composeLiteral(mcpCatalogJSONStr))
 				continue
 			}
 			// 服务专属变量优先，未配置时静默置空并由服务内 pform.EnvDSN 自动回落到单库 PF_SHARED_DATABASE_URL + PF_DB_SCHEMA。
