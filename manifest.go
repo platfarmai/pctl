@@ -514,8 +514,9 @@ func (m Manifest) ConsumesMCPCatalog() bool {
 	return false
 }
 
-// boundaryKongPath 生成严格按路径段边界匹配的 Kong 3.x 正则路径（`~^/api/foo/bar(/.*)?$`），
+// boundaryKongPath 生成严格按路径段边界匹配的 Kong 3.x 正则路径（`~/api/foo/bar(/.*)?$`），
 // 防止 `/account` 前缀误命中 `/account_admin`。
+// Kong 3.x 要求正则路径以 `~/` 开头（`~^/` 会被 schema 拒绝、网关无法启动），且会自动锚定开头。
 func boundaryKongPath(mountPath, rel string) string {
 	base := strings.TrimRight(strings.TrimSpace(mountPath), "/")
 	p := strings.TrimSpace(rel)
@@ -542,7 +543,7 @@ func boundaryKongPath(mountPath, rel string) string {
 			segs[i] = regexp.QuoteMeta(s)
 		}
 	}
-	return "~^" + strings.Join(segs, "/") + "(/.*)?$"
+	return "~" + strings.Join(segs, "/") + "(/.*)?$"
 }
 
 func expandRouteMethods(raw string) []string {
