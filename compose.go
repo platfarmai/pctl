@@ -352,6 +352,9 @@ func renderService(b *strings.Builder, m Manifest, all []Manifest, catalogJSON, 
 			fmt.Fprintf(b, "      https_proxy: http://egress-%s:3128\n", m.ID)
 			b.WriteString("      NO_PROXY: gateway,plugin-pg,localhost,127.0.0.1\n")
 			b.WriteString("      no_proxy: gateway,plugin-pg,localhost,127.0.0.1\n")
+			for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"} {
+				emittedEnv[k] = true
+			}
 		}
 		if wantsOutboundProxy {
 			b.WriteString("      PF_OUTBOUND_PROXY: ${PF_OUTBOUND_PROXY:-}\n")
@@ -363,6 +366,9 @@ func renderService(b *strings.Builder, m Manifest, all []Manifest, catalogJSON, 
 			b.WriteString("      all_proxy: ${PF_OUTBOUND_PROXY:-}\n")
 			fmt.Fprintf(b, "      NO_PROXY: %s\n", noProxy)
 			fmt.Fprintf(b, "      no_proxy: %s\n", noProxy)
+			for _, k := range []string{"PF_OUTBOUND_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"} {
+				emittedEnv[k] = true
+			}
 		}
 		if consumesMCP {
 			b.WriteString("      PF_MCP_CATALOG_FILE: /pf/mcp-catalog.json\n")
