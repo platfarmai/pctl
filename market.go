@@ -102,7 +102,7 @@ func marketIndexBase() string {
 
 // permissionTier 计算插件权限风险等级（green=零特权 / yellow=仅需身份 / orange=跨服务调用或外网出站）。
 func permissionTier(m Manifest) string {
-	if len(m.Permissions.Calls) > 0 || len(m.Permissions.Egress) > 0 {
+	if len(m.Permissions.Calls) > 0 || len(m.Permissions.OptionalCalls) > 0 || m.Permissions.CallsMCPCatalog || len(m.Permissions.Egress) > 0 {
 		return "orange"
 	}
 	if m.Permissions.NeedsIdentity {
@@ -396,6 +396,9 @@ func marketInfo(id, ver string) error {
 		if len(v.Manifest.Permissions.Calls) > 0 {
 			fmt.Printf("  权限-调用: %s\n", strings.Join(v.Manifest.Permissions.Calls, ", "))
 		}
+		if len(v.Manifest.Permissions.OptionalCalls) > 0 {
+			fmt.Printf("  权限-可选协同: %s\n", strings.Join(v.Manifest.Permissions.OptionalCalls, ", "))
+		}
 		if len(v.Manifest.Permissions.Egress) > 0 {
 			fmt.Printf("  权限-出网: %s\n", strings.Join(v.Manifest.Permissions.Egress, ", "))
 		}
@@ -459,6 +462,9 @@ func marketInstall(root, id, ver string, dryRun bool) error {
 		id, v.Version, permissionTier(m), displayRef)
 	if len(m.Permissions.Calls) > 0 {
 		fmt.Printf("  申请权限（calls）: %s\n", strings.Join(m.Permissions.Calls, ", "))
+	}
+	if len(m.Permissions.OptionalCalls) > 0 {
+		fmt.Printf("  可选协同（optional_calls）: %s\n", strings.Join(m.Permissions.OptionalCalls, ", "))
 	}
 	if len(m.Permissions.Egress) > 0 {
 		fmt.Printf("  申请出网（egress）: %s\n", strings.Join(m.Permissions.Egress, ", "))

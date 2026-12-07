@@ -132,6 +132,19 @@ func (s *console) admin(next func(http.ResponseWriter, *http.Request, string)) h
 
 func (s *console) handleLogin(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+	var m map[string]any
+	if json.Unmarshal(body, &m) == nil && m != nil {
+		if tc, ok := m["totpCode"].(string); ok && tc != "" {
+			if _, hasTotp := m["totp"]; !hasTotp {
+				if _, hasUpper := m["Totp"]; !hasUpper {
+					m["totp"] = tc
+					if patched, err := json.Marshal(m); err == nil {
+						body = patched
+					}
+				}
+			}
+		}
+	}
 	resp, err := http.Post(s.authURL+"/auth/login", "application/json", bytes.NewReader(body))
 	if err != nil {
 		jsonErr(w, 502, "auth unreachable")
@@ -204,7 +217,11 @@ func (s *console) handleApps(w http.ResponseWriter, _ *http.Request, _ string) {
 }
 
 func (s *console) handleToggle(w http.ResponseWriter, r *http.Request, user string) {
-	id := r.PathValue("id")
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !declNameRE.MatchString(id) {
+		jsonErr(w, 400, "invalid plugin id")
+		return
+	}
 	var in struct{ Enable bool }
 	if json.NewDecoder(r.Body).Decode(&in) != nil {
 		jsonErr(w, 400, "body {enable: bool} required")
@@ -286,8 +303,8 @@ func (s *console) handleMarketCatalog(w http.ResponseWriter, _ *http.Request, _ 
 
 func (s *console) handleMarketInfo(w http.ResponseWriter, r *http.Request, _ string) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if id == "" {
-		jsonErr(w, 400, "id query parameter required")
+	if !declNameRE.MatchString(id) {
+		jsonErr(w, 400, "invalid plugin id")
 		return
 	}
 	entry, err := loadMarketEntryAnySource(id)
@@ -306,7 +323,12 @@ func (s *console) handleMarketInfo(w http.ResponseWriter, r *http.Request, _ str
 }
 
 func (s *console) handleLogs(w http.ResponseWriter, r *http.Request, _ string) {
-	logs, err := containerLogs(r.PathValue("id"), 100)
+	id := strings.TrimSpace(r.PathValue("id"))
+	if !declNameRE.MatchString(id) {
+		jsonErr(w, 400, "invalid plugin id")
+		return
+	}
+	logs, err := containerLogs(id, 100)
 	if err != nil {
 		jsonErr(w, 500, err.Error())
 		return

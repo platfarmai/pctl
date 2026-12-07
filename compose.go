@@ -40,7 +40,7 @@ func renderServicesCompose(manifests []Manifest, servicesOnly bool) string {
 	mcpCat := mcpCatalogJSON(manifests)
 	noProxy := synthesizedNoProxy(manifests)
 	for _, m := range manifests {
-		renderService(&b, m, catalog, mcpCat, noProxy)
+		renderService(&b, m, manifests, catalog, mcpCat, noProxy)
 		if m.IsThirdParty() && len(m.Permissions.Egress) > 0 {
 			renderEgressProxy(&b, m)
 			hasEgress = true
@@ -78,7 +78,7 @@ func renderGateway(b *strings.Builder, pluginNets []string) {
       KONG_DNS_VALID_TTL: "5"
       KONG_NGINX_WORKER_PROCESSES: ${KONG_NGINX_WORKER_PROCESSES:-1} # Redis 限流时可改为 auto
       KONG_UNTRUSTED_LUA: sandbox # pre-function 需 require（SSO/scope 校验 specs/006+009，响应加密附录 F）
-      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson,resty.openssl.kdf,resty.openssl.cipher,resty.random
+      KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: cjson,resty.redis,resty.openssl.kdf,resty.openssl.cipher,resty.random
     ports:
       - "${PF_GATEWAY_PORT:-18000}:8000"
     volumes:
@@ -180,20 +180,22 @@ func mcpCatalog(manifests []Manifest) []mcpCatalogEntry {
 			scopeDesc[s.Name] = s.Desc
 		}
 		for _, t := range m.MCPTools {
-			key := m.ID + ":" + t.Method() + " " + t.Path()
+			tPath := t.NormalizedPath(m.Mount.Path)
+			sc := t.EffectiveScope(m.ID)
+			key := m.ID + ":" + t.Method() + " " + tPath
 			seenRoute[key] = true
 			seenName[t.Name] = true
 			desc := strings.TrimSpace(t.Desc)
 			if desc == "" {
-				desc = scopeDesc[t.Scope]
+				desc = scopeDesc[sc]
 			}
 			out = append(out, mcpCatalogEntry{
 				Name:             t.Name,
 				Service:          m.ID,
 				Desc:             desc,
 				Method:           t.Method(),
-				Path:             t.Path(),
-				Scope:            qualifyScope(m.ID, t.Scope),
+				Path:             tPath,
+				Scope:            qualifyScope(m.ID, sc),
 				ApprovalRequired: t.ApprovalRequired,
 				InputSchema:      t.InputSchema,
 			})
@@ -265,7 +267,43 @@ func synthesizedNoProxy(manifests []Manifest) string {
 	return strings.Join(out, ",")
 }
 
-func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONStr, noProxy string) {
+const mcpCatalogInlineMaxBytes = 65536
+
+// effectiveAcceptServiceTokens 自动合并显式声明的 auth.accept_service_tokens 与全平台所有经 EffectiveCalls 声明调用本服务的上游调用方 ID。
+func effectiveAcceptServiceTokens(m Manifest, all []Manifest) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, s := range m.Auth.AcceptServiceTokens {
+		add(s)
+	}
+	if m.ID != "" {
+		for _, caller := range all {
+			if caller.ID == "" {
+				continue
+			}
+			for _, call := range caller.EffectiveCalls(all) {
+				target, _, ok := strings.Cut(strings.TrimSpace(call), ":")
+				if !ok {
+					target = strings.TrimSpace(call)
+				}
+				if target == m.ID {
+					add(caller.ID)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func renderService(b *strings.Builder, m Manifest, all []Manifest, catalogJSON, mcpCatalogJSONStr, noProxy string) {
 	fmt.Fprintf(b, "  %s:\n", m.ID)
 	if m.IsThirdParty() {
 		image := m.Source.Image
@@ -287,18 +325,25 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONSt
 	hasEgress := m.IsThirdParty() && len(m.Permissions.Egress) > 0
 	wantsOutboundProxy := !m.IsThirdParty() && (m.Runtime.OutboundProxy == "optional" || m.Runtime.OutboundProxy == "required")
 	needsIdentity := !m.IsThirdParty() || m.Permissions.NeedsIdentity
+	consumesMCP := m.ConsumesMCPCatalog()
+	acceptTokens := effectiveAcceptServiceTokens(m, all)
+	effCalls := m.EffectiveCalls(all)
 	dbSchema := ""
 	if !m.IsThirdParty() {
 		dbSchema = m.SchemaName()
 	}
-	if len(m.Runtime.Env) > 0 || len(m.Auth.AcceptServiceTokens) > 0 || m.Data.TablePrefix != "" || dbSchema != "" || hasEgress || wantsOutboundProxy || needsIdentity {
+	if len(m.Runtime.Env) > 0 || len(acceptTokens) > 0 || (!m.IsThirdParty() && len(effCalls) > 0) || m.Data.TablePrefix != "" || dbSchema != "" || hasEgress || wantsOutboundProxy || needsIdentity || consumesMCP {
 		b.WriteString("    environment:\n")
+		emittedEnv := map[string]bool{}
 		if needsIdentity {
 			b.WriteString("      JWT_EXTRA_PUB_DIR: /pf/jwt-extra\n")
+			emittedEnv["JWT_EXTRA_PUB_DIR"] = true
 		}
 		if dbSchema != "" {
 			b.WriteString("      PF_SHARED_DATABASE_URL: ${DATABASE_URL:-}\n")
 			fmt.Fprintf(b, "      PF_DB_SCHEMA: %s\n", dbSchema)
+			emittedEnv["PF_SHARED_DATABASE_URL"] = true
+			emittedEnv["PF_DB_SCHEMA"] = true
 		}
 		if hasEgress { // specs/024：出网只能走白名单代理
 			fmt.Fprintf(b, "      HTTP_PROXY: http://egress-%s:3128\n", m.ID)
@@ -319,7 +364,19 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONSt
 			fmt.Fprintf(b, "      NO_PROXY: %s\n", noProxy)
 			fmt.Fprintf(b, "      no_proxy: %s\n", noProxy)
 		}
+		if consumesMCP {
+			b.WriteString("      PF_MCP_CATALOG_FILE: /pf/mcp-catalog.json\n")
+			emittedEnv["PF_MCP_CATALOG_FILE"] = true
+			emittedEnv["PF_MCP_CATALOG"] = true
+			if len(mcpCatalogJSONStr) < mcpCatalogInlineMaxBytes {
+				fmt.Fprintf(b, "      PF_MCP_CATALOG: %s\n", composeLiteral(mcpCatalogJSONStr))
+			}
+		}
 		for _, v := range m.Runtime.Env {
+			if emittedEnv[v] {
+				continue
+			}
+			emittedEnv[v] = true
 			if v == "PF_REDIS_URL" {
 				fmt.Fprintf(b, "      %s: ${PF_REDIS_URL:-redis://redis:6379/0}\n", v)
 				continue
@@ -332,15 +389,19 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONSt
 				fmt.Fprintf(b, "      %s: %s\n", v, composeLiteral(catalogJSON))
 				continue
 			}
-			if v == "PF_MCP_CATALOG" { // Agent Mesh 全局受控 MCP 工具目录由各服务清单自动汇聚生成
-				fmt.Fprintf(b, "      %s: %s\n", v, composeLiteral(mcpCatalogJSONStr))
-				continue
-			}
 			// 服务专属变量优先，未配置时静默置空并由服务内 pform.EnvDSN 自动回落到单库 PF_SHARED_DATABASE_URL + PF_DB_SCHEMA。
 			fmt.Fprintf(b, "      %s: ${%s:-${%s:-}}\n", v, scopedEnvName(m.ID, v), v)
 		}
-		if len(m.Auth.AcceptServiceTokens) > 0 {
-			joined := strings.Join(m.Auth.AcceptServiceTokens, ",")
+		if !m.IsThirdParty() && len(effCalls) > 0 {
+			for _, credVar := range []string{"PF_CLIENT_ID", "PF_CLIENT_SECRET"} {
+				if !emittedEnv[credVar] {
+					emittedEnv[credVar] = true
+					fmt.Fprintf(b, "      %s: ${%s:-${%s:-}}\n", credVar, scopedEnvName(m.ID, credVar), credVar)
+				}
+			}
+		}
+		if len(acceptTokens) > 0 {
+			joined := strings.Join(acceptTokens, ",")
 			if strings.Contains(joined, "*") {
 				joined = composeLiteral(joined)
 			}
@@ -350,10 +411,22 @@ func renderService(b *strings.Builder, m Manifest, catalogJSON, mcpCatalogJSONSt
 			fmt.Fprintf(b, "      PF_TABLE_PREFIX: %s\n", m.Data.TablePrefix)
 		}
 	}
-	// 验签公钥挂载：第一方默认给；第三方按 needs_identity（公钥非密，可安全下发）
+	// 验签公钥挂载：第一方默认给；第三方按 needs_identity（公钥非密，可安全下发）；MCP 消费方挂载只读目录文件
+	var vols []string
 	if !m.IsThirdParty() || m.Permissions.NeedsIdentity {
-		b.WriteString("    volumes:\n      - ./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro\n")
-		b.WriteString("      - ./.keys/jwks-extra:/pf/jwt-extra:ro\n")
+		vols = append(vols,
+			"./.keys/pf-auth.pem.pub:/pf/jwt.pub:ro",
+			"./.keys/jwks-extra:/pf/jwt-extra:ro",
+		)
+	}
+	if consumesMCP {
+		vols = append(vols, "./gateway/mcp-catalog.json:/pf/mcp-catalog.json:ro")
+	}
+	if len(vols) > 0 {
+		b.WriteString("    volumes:\n")
+		for _, vol := range vols {
+			b.WriteString("      - " + vol + "\n")
+		}
 	}
 	if wantsOutboundProxy {
 		b.WriteString("    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n")

@@ -59,6 +59,10 @@ func run(args []string) error {
 		return runNewOpts(root, id, lang, full, outDir)
 	case "sync":
 		return runSync(root)
+	case "sdk":
+		return runSDK(root, args[1:])
+	case "backbone":
+		return runBackbone(root, args[1:])
 	case "check":
 		e2e := len(args) > 1 && args[1] == "--e2e"
 		return runCheck(root, e2e)
@@ -120,6 +124,8 @@ func usageError() error {
   pctl init [dir]                   空目录生成 .keys/ + gateway/kong.yml（拉镜像启动用）
   pctl new <svc-id> [--lang go|rust|py|php] [--full] [--out <目录>]  生成服务/全栈插件骨架（--full 含 pform+Inertia+Vue3）
   pctl sync                         清单 → kong.yml + compose 片段（含密钥自举）
+  pctl sdk sync [dir...]            将最新平台 SDK 同步至指定服务/插件目录（默认全部已发现服务）
+  pctl backbone <init|render>       编译自营全球多云/跨境中继高速骨干网配置（内核 WireGuard + 多协议回退）
   pctl check [--e2e]                清单校验（--e2e 附加运行容器内契约测试）
   pctl list                         平台服务总览
   pctl install <目录 | 镜像>         热安装插件（支持本地目录或自包含 OCI 镜像直装）

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -125,6 +126,7 @@ func stageFromOCIImage(imageRef string) (string, func(), error) {
 	if m.IsThirdParty() {
 		normalizeThirdPartyManifest(&m, m.ID)
 	}
+	normalizeManifest(&m)
 	m.Source.Type = "image"
 	baseImg := imageRef
 	if idx := strings.Index(imageRef, "@sha256:"); idx > 0 {
@@ -201,8 +203,18 @@ func runInstall(root, pluginTarget string) error {
 				return fmt.Errorf("插件库开号失败: %w", err)
 			}
 		}
-		if err := registerPluginClient(root, m); err != nil {
-			return fmt.Errorf("插件凭据注册失败: %w", err)
+	}
+	if allManifests, lerr := loadManifests(root); lerr == nil {
+		var enabled []Manifest
+		for _, am := range allManifests {
+			if am.IsEnabled() {
+				enabled = append(enabled, am)
+			}
+		}
+		if calls := m.EffectiveCalls(enabled); len(calls) > 0 {
+			if err := registerPluginClient(root, m, calls); err != nil {
+				return fmt.Errorf("插件凭据注册失败: %w", err)
+			}
 		}
 	}
 
@@ -325,13 +337,16 @@ func provisionPluginDB(root string, m Manifest) error {
 	return writePluginEnv(root, m.ID, map[string]string{"DATABASE_URL": url})
 }
 
-// registerPluginClient 经 auth 的 register-client CLI 开出 client_credentials，写入插件 env。
-func registerPluginClient(root string, m Manifest) error {
+// registerPluginClient 经 auth 的 register-client CLI 开出 client_credentials，写入插件/服务凭据文件。
+func registerPluginClient(root string, m Manifest, calls []string) error {
+	if len(calls) == 0 {
+		return nil
+	}
 	if err := composeUp(root, "--no-recreate", "--wait", "auth"); err != nil {
 		return err
 	}
 	out, err := composeExecCapture(root, "auth", "/auth",
-		"-register-client", m.ID, "-scopes", strings.Join(m.Permissions.Calls, ","))
+		"-register-client", m.ID, "-scopes", strings.Join(calls, ","))
 	if err != nil {
 		return err
 	}
@@ -344,23 +359,86 @@ func registerPluginClient(root string, m Manifest) error {
 	if vars["PF_CLIENT_SECRET"] == "" {
 		return fmt.Errorf("未能从 register-client 输出解析 secret")
 	}
-	return writePluginEnv(root, m.ID, vars)
+	if err := writePluginEnv(root, m.ID, vars); err != nil {
+		return err
+	}
+	if !m.IsThirdParty() {
+		// 第一方插件/服务经 compose 变量插值注入专属凭据，同步 upsert 至根 .env
+		_ = upsertEnvFile(filepath.Join(root, ".env"), 0o600, map[string]string{
+			scopedEnvName(m.ID, "PF_CLIENT_ID"):     m.ID,
+			scopedEnvName(m.ID, "PF_CLIENT_SECRET"): vars["PF_CLIENT_SECRET"],
+		})
+	}
+	return nil
 }
 
-// writePluginEnv 追加/创建 .env.plugins/<id>.env（gitignore，仅注入该插件容器）。
+// writePluginEnv 创建或按 key-value 幂等更新 .env.plugins/<id>.env（gitignore，仅注入该插件容器）。
 func writePluginEnv(root, id string, vars map[string]string) error {
 	dir := filepath.Join(root, ".env.plugins")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, id+".env")
-	existing, _ := os.ReadFile(path)
-	var b strings.Builder
-	b.Write(existing)
-	for k, v := range vars {
-		fmt.Fprintf(&b, "%s=%s\n", k, v)
+	return upsertEnvFile(path, 0o600, vars)
+}
+
+// upsertEnvFile 解析已有 env 文件，保留注释与未知键，原位替换已存在键并追加新键（绝不产生重复键行）。
+func upsertEnvFile(path string, perm os.FileMode, vars map[string]string) error {
+	existing, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	emitted := map[string]bool{}
+	var outLines []string
+
+	if len(existing) > 0 {
+		normalized := strings.ReplaceAll(string(existing), "\r\n", "\n")
+		lines := strings.Split(strings.TrimRight(normalized, "\n"), "\n")
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				outLines = append(outLines, line)
+				continue
+			}
+			k, _, ok := strings.Cut(line, "=")
+			if !ok {
+				outLines = append(outLines, line)
+				continue
+			}
+			key := strings.TrimSpace(k)
+			if key == "" {
+				outLines = append(outLines, line)
+				continue
+			}
+			if emitted[key] {
+				continue
+			}
+			emitted[key] = true
+			if newVal, updating := vars[key]; updating {
+				outLines = append(outLines, key+"="+newVal)
+			} else {
+				outLines = append(outLines, line)
+			}
+		}
+	}
+
+	if len(vars) > 0 {
+		var remaining []string
+		for k := range vars {
+			if k != "" && !emitted[k] {
+				remaining = append(remaining, k)
+			}
+		}
+		sort.Strings(remaining)
+		for _, k := range remaining {
+			outLines = append(outLines, k+"="+vars[k])
+		}
+	}
+
+	if len(outLines) == 0 {
+		return os.WriteFile(path, nil, perm)
+	}
+	return os.WriteFile(path, []byte(strings.Join(outLines, "\n")+"\n"), perm)
 }
 
 func runToggle(root, id string, enable bool) error {

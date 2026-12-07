@@ -1,5 +1,5 @@
-// SDK 漂移检查：templates/<lang> 里的验签中间件应与 sdk/<lang> 的唯一实现一致。
-// 模板是生成起点，sdk 是收敛后的事实来源；两边分叉时 check 报黄，不阻断。
+// SDK 完整性与漂移检查：核验 sdk/{go,py,php,rust} 权威验签实现存在、模板正确引用 pfauth，
+// 并检测各服务已暂存的 <svc>/sdk/* 是否落后于最新平台 SDK。
 package main
 
 import (
@@ -7,30 +7,73 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// sdkSources 语言 → 需与 sdk/<lang> 保持一致的模板相对路径。
-var sdkSources = map[string]string{
-	"go":   "main.go",
-	"py":   "main.py",
-	"php":  "router.php",
-	"rust": filepath.Join("src", "main.rs"),
+type sdkSpec struct {
+	canonRel    string
+	tmplRel     string
+	stagedRel   string
+	tmplKeyword string
+}
+
+var sdkSpecs = map[string]sdkSpec{
+	"go": {
+		canonRel:    filepath.Join("sdk", "go", "pfauth", "pfauth.go"),
+		tmplRel:     filepath.Join("templates", "go-service", "main.go"),
+		stagedRel:   filepath.Join("sdk", "pfauth", "pfauth.go"),
+		tmplKeyword: "pfauth",
+	},
+	"py": {
+		canonRel:    filepath.Join("sdk", "py", "pfauth.py"),
+		tmplRel:     filepath.Join("templates", "py-service", "main.py"),
+		stagedRel:   filepath.Join("sdk", "pfauth.py"),
+		tmplKeyword: "pfauth",
+	},
+	"php": {
+		canonRel:    filepath.Join("sdk", "php", "pfauth.php"),
+		tmplRel:     filepath.Join("templates", "php-service", "router.php"),
+		stagedRel:   filepath.Join("sdk", "pfauth.php"),
+		tmplKeyword: "pfauth.php",
+	},
+	"rust": {
+		canonRel:    filepath.Join("sdk", "rust", "src", "lib.rs"),
+		tmplRel:     filepath.Join("templates", "rust-service", "src", "main.rs"),
+		stagedRel:   filepath.Join("sdk", "rust", "src", "lib.rs"),
+		tmplKeyword: "pfauth",
+	},
 }
 
 func reportSDKDrift(root string) {
-	for lang, rel := range sdkSources {
-		tmpl := filepath.Join(root, "templates", lang+"-service", rel)
-		canon := filepath.Join(root, "sdk", lang, filepath.Base(rel))
-		tb, errT := os.ReadFile(tmpl)
-		cb, errC := os.ReadFile(canon)
-		switch {
-		case errC != nil:
-			continue // 该语言尚未收敛到 sdk/，不报
-		case errT != nil:
-			fmt.Printf("⚠️  sdk/%s 存在但模板缺失 %s\n", lang, rel)
-		case sha256.Sum256(tb) != sha256.Sum256(cb):
-			fmt.Printf("⚠️  %s 验签中间件与 sdk/%s 漂移（改模板后同步 sdk，或反过来）\n",
-				filepath.Join("templates", lang+"-service", rel), lang)
+	manifests, _ := loadManifests(root)
+	for _, lang := range []string{"go", "py", "php", "rust"} {
+		spec := sdkSpecs[lang]
+		canonPath := filepath.Join(root, spec.canonRel)
+		cb, errC := os.ReadFile(canonPath)
+		if errC != nil {
+			continue // 镜像部署工作区无 sdk/ 源码目录时静默跳过
+		}
+		tmplPath := filepath.Join(root, spec.tmplRel)
+		if tb, errT := os.ReadFile(tmplPath); errT != nil {
+			fmt.Printf("⚠️  %s 存在但模板缺失 %s\n", spec.canonRel, spec.tmplRel)
+		} else if !strings.Contains(string(tb), spec.tmplKeyword) {
+			fmt.Printf("⚠️  %s 未接入 %s（%s）\n", spec.tmplRel, spec.tmplKeyword, spec.canonRel)
+		}
+
+		canonSum := sha256.Sum256(cb)
+		for _, m := range manifests {
+			if m.IsThirdParty() || m.Dir == "" || strings.ToLower(strings.TrimSpace(m.Lang)) != lang {
+				continue
+			}
+			stagedPath := filepath.Join(m.Dir, spec.stagedRel)
+			sb, errS := os.ReadFile(stagedPath)
+			if errS != nil {
+				continue
+			}
+			if sha256.Sum256(sb) != canonSum {
+				fmt.Printf("⚠️  %s 的暂存 SDK (%s) 与 %s 漂移（可执行 pctl sdk sync 同步）\n",
+					m.ID, spec.stagedRel, spec.canonRel)
+			}
 		}
 	}
 }

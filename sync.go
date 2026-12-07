@@ -63,9 +63,17 @@ func runSync(root string) error {
 	} else {
 		os.Unsetenv("AUTH_UPSTREAMS")
 	}
-	kong := renderKong(enabled, pubPEM, redisRateLimit())
+	extraKeys := loadExtraPubKeys(root)
+	kong := renderKongWithExtraKeys(enabled, pubPEM, extraKeys, redisRateLimit())
+	if err := os.MkdirAll(filepath.Join(root, "gateway"), 0o755); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(root, "gateway", "kong.yml"), []byte(kong), 0o644); err != nil {
 		return fmt.Errorf("write kong.yml: %w", err)
+	}
+	mcpJSON := mcpCatalogJSON(enabled)
+	if err := os.WriteFile(filepath.Join(root, "gateway", "mcp-catalog.json"), []byte(mcpJSON+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write mcp-catalog.json: %w", err)
 	}
 	compose := renderServicesCompose(enabled, composeServicesOnly(root))
 	if err := os.WriteFile(filepath.Join(root, "docker-compose.services.yml"), []byte(compose), 0o644); err != nil {
@@ -90,18 +98,24 @@ func stageSDK(root string, manifests []Manifest) error {
 		if m.IsThirdParty() || m.Dir == "" {
 			continue
 		}
-		switch m.Lang {
-		case "py", "php":
-			src := filepath.Join(root, "sdk", m.Lang)
-			dst := filepath.Join(m.Dir, "sdk")
-			if err := copyFlatDir(src, dst); err != nil {
-				return err
-			}
-		case "go":
-			if err := stageGoSDKs(filepath.Join(root, "sdk", "go"), filepath.Join(m.Dir, "sdk")); err != nil {
-				return err
-			}
+		if err := stageServiceSDK(root, m.Lang, m.Dir); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func stageServiceSDK(root, lang, serviceDir string) error {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "py", "php":
+		l := strings.ToLower(strings.TrimSpace(lang))
+		src := filepath.Join(root, "sdk", l)
+		dst := filepath.Join(serviceDir, "sdk")
+		return copyFlatDir(src, dst)
+	case "go":
+		return stageGoSDKs(filepath.Join(root, "sdk", "go"), filepath.Join(serviceDir, "sdk"))
+	case "rust":
+		return stageRustSDK(filepath.Join(root, "sdk", "rust"), filepath.Join(serviceDir, "sdk", "rust"))
 	}
 	return nil
 }
@@ -118,7 +132,7 @@ func copyFlatDir(src, dst string) error {
 		return err
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || strings.HasSuffix(e.Name(), ".pyc") {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(src, e.Name()))
@@ -132,7 +146,46 @@ func copyFlatDir(src, dst string) error {
 	return nil
 }
 
-// stageGoSDKs 遍历 sdk/go/* 子目录（pfauth、pform、pfinertia、metrics、otelx 等），
+// stageRustSDK 将 sdk/rust（Cargo.toml、Cargo.lock、src/*，排除 target 与隐藏目录）同步至 <serviceDir>/sdk/rust。
+func stageRustSDK(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return os.MkdirAll(dst, 0o755)
+		}
+		if d.IsDir() {
+			if d.Name() == "target" || strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), raw, 0o644)
+	})
+}
+
+// stageGoSDKs 遍历 sdk/go/* 子目录（pfauth、pfclient、pfcrypto、pfnet、pform、pfinertia、metrics、otelx 等），
 // 将每个包的 .go（排除 *_test.go）、go.mod、go.sum 同步到 <serviceDir>/sdk/<pkgName>。
 func stageGoSDKs(goSDKRoot, serviceSDKDir string) error {
 	pkgs, err := os.ReadDir(goSDKRoot)
@@ -342,43 +395,134 @@ func rateLimitYAML(minute int, indent string) string {
 	return fmt.Sprintf("%s- name: rate-limiting\n%s  config: { minute: %d, policy: local, limit_by: ip }\n", indent, indent, minute)
 }
 
-// openScopeGateYAML 生成开放路由的 scope 校验 pre-function（specs/009）：
-// 要求 tokenType=app 且路由 scope ∈ token.scopes，否则 403；并写 X-PF-App-Key 供限流/计量。
-func openScopeGateYAML(scope, indent string) string {
-	// Kong 沙箱禁止 require(jwt_parser)，故手动解 JWT payload（不验签——签名由 jwt 插件校验）。
-	lua := strings.ReplaceAll(`local auth = kong.request.get_header("authorization")
-if not auth then return kong.response.exit(401, { error = "app token required" }) end
-local token = string.gsub(auth, "^Bearer%s+", "")
-local seg = {}
-for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
-local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-local pad = #b64 % 4
-if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-local raw = ngx.decode_base64(b64)
-if not raw then return kong.response.exit(401, { error = "invalid token" }) end
-local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
-if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
-if claims.tokenType ~= "app" then return kong.response.exit(403, { error = "open API requires an app token" }) end
-local ok = false
-for _, s in ipairs(claims.scopes or {}) do if s == "__SCOPE__" then ok = true break end end
-if not ok then return kong.response.exit(403, { error = "missing scope __SCOPE__" }) end
-kong.service.request.set_header("X-PF-App-Key", claims.appKey or "")`, "__SCOPE__", scope)
-
-	var b strings.Builder
-	b.WriteString(indent + "- name: pre-function\n")
-	b.WriteString(indent + "  config:\n")
-	b.WriteString(indent + "    access:\n")
-	b.WriteString(indent + "      - |\n")
-	for _, line := range strings.Split(lua, "\n") {
-		b.WriteString(indent + "          " + line + "\n")
-	}
-	return b.String()
+type extraPubKey struct {
+	KID string
+	PEM string
 }
 
-// adminRoleGateLua 网关执行清单 admin_routes 的 L2：用户 token 必须 role=admin。
-// service/app token 不带 role，由各自的 scope 闸门管，这里放行。
-// ⚠️ 返回裸 Lua（不含 return 顶层退出），交由 mergeAccessLua 包进 do..end 合并到单个 pre-function。
+// loadExtraPubKeys 读取 .keys/jwks-extra/*.pub 轮换过渡公钥，使 pctl rotate-keys 后在途 token 在 Kong 继续可验。
+func loadExtraPubKeys(root string) []extraPubKey {
+	dir := filepath.Join(root, ".keys", "jwks-extra")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []extraPubKey
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".pub") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+			continue
+		}
+		kid := pubKeyID(raw)
+		if kid == "unknown" || kid == "" {
+			kid = strings.TrimSuffix(e.Name(), ".pub")
+		}
+		out = append(out, extraPubKey{KID: kid, PEM: string(raw)})
+	}
+	return out
+}
+
+func jwtPluginYAML(indent, keyClaim string) string {
+	if keyClaim == "" {
+		keyClaim = "iss"
+	}
+	return fmt.Sprintf("%s- name: jwt\n%s  config: { key_claim_name: %s, claims_to_verify: [\"exp\"], run_on_preflight: false }\n",
+		indent, indent, keyClaim)
+}
+
+// globalIngressLua 网关全局与路由级统一入口护栏：
+// 1. 拒绝包含 `..` 或大小写无关 `%2e`（含双重编码 `%252e`）的路径穿越请求；
+// 2. 入站剥离客户端伪造的 `X-PF-App-Key` 头，防止污染合作伙伴配额计量；
+// 3. Cookie `pf_access` → `Authorization: Bearer` 转换时，对写方法强制校验 `Sec-Fetch-Site` 与 `Origin` 防 CSRF。
+func globalIngressLua() string {
+	return `do
+  local raw_path = kong.request.get_raw_path() or kong.request.get_path() or ""
+  local low_path = string.lower(raw_path)
+  if string.find(low_path, "..", 1, true) or string.find(low_path, "%2e", 1, true) or string.find(low_path, "%252e", 1, true) then
+    return kong.response.exit(400, { error = "invalid path" })
+  end
+  kong.service.request.clear_header("X-PF-App-Key")
+  local h = kong.request.get_header("authorization")
+  if not h then
+    local ck = kong.request.get_header("cookie")
+    if ck then
+      local t = string.match(ck, "pf_access=([^;%s]+)")
+      if t then
+        local m = kong.request.get_method()
+        if m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" then
+          local sfs = kong.request.get_header("sec-fetch-site")
+          if sfs and string.lower(sfs) == "cross-site" then
+            return kong.response.exit(403, { error = "cross-site cookie request forbidden" })
+          end
+          local origin = kong.request.get_header("origin")
+          if origin and origin ~= "" then
+            local origin_host = string.lower(string.match(origin, "^https?://([^/]+)") or "")
+            local req_host = string.lower(kong.request.get_header("host") or "")
+            local xfh = kong.request.get_header("x-forwarded-host") or ""
+            local xf_host = string.lower(string.match(xfh, "^%s*([^,%s]+)") or "")
+            if origin_host == "" or (origin_host ~= req_host and origin_host ~= xf_host) then
+              return kong.response.exit(403, { error = "origin mismatch" })
+            end
+          end
+        end
+        kong.service.request.set_header("authorization", "Bearer " .. t)
+      end
+    end
+  end
+end`
+}
+
+// openScopeGateLua 开放路由双轨鉴权（specs/009 + Mesh/前端双轨互通）：
+// - tokenType == "app"：强校验开放 scope，注入受信任 X-PF-App-Key 与 kong.ctx.shared.pf_app_key；
+// - tokenType == "access" | "service"：放行进入后续常规 serviceCallGateLua + revocationGateLua；
+// - 其它 tokenType：403 拒绝。
+func openScopeGateLua(svcID, scope string) string {
+	r := strings.NewReplacer("__SVC__", svcID, "__SCOPE__", scope)
+	return r.Replace(`do
+  if kong.request.get_method() ~= "OPTIONS" then
+    local auth = kong.request.get_header("authorization")
+    if not auth then return kong.response.exit(401, { error = "token required" }) end
+    local token = string.gsub(auth, "^Bearer%s+", "")
+    local seg = {}
+    for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
+    if #seg < 2 then return kong.response.exit(401, { error = "invalid token" }) end
+    local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+    local pad = #b64 % 4
+    if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+    local raw = ngx.decode_base64(b64)
+    if not raw then return kong.response.exit(401, { error = "invalid token" }) end
+    local ok_json, claims = pcall(function() return require("cjson").decode(raw) end)
+    if not ok_json or not claims then return kong.response.exit(401, { error = "invalid token" }) end
+    if claims.tokenType == "app" then
+      local ok = false
+      for _, s in ipairs(claims.scopes or {}) do
+        if s == "__SCOPE__" or s == "__SVC__:__SCOPE__" then ok = true break end
+      end
+      if not ok then return kong.response.exit(403, { error = "missing scope __SCOPE__" }) end
+      local ak = claims.appKey or ""
+      kong.service.request.set_header("X-PF-App-Key", ak)
+      kong.ctx.shared.pf_app_key = ak
+    elseif claims.tokenType ~= "access" and claims.tokenType ~= "service" then
+      return kong.response.exit(403, { error = "unsupported token type" })
+    end
+  end
+end`)
+}
+
+// openScopeGateYAML 生成开放路由的唯一 pre-function：入口护栏 + 双轨 app/access/service 校验 + calls 闸门 + 吊销检查。
+func openScopeGateYAML(svcID, scope, indent string) string {
+	return preFunctionPhases(indent, map[string]string{
+		"access": mergeAccessLua(globalIngressLua(), openScopeGateLua(svcID, scope), serviceCallGateLua(svcID), revocationGateLua()),
+	})
+}
+
+// adminRoleGateLua 网关执行清单 admin_routes 的 L2：
+// - 显式拒绝 tokenType == "app"（403）；
+// - tokenType == "access" 必须 role == "admin"；
+// - tokenType == "service" 须同时通过同路由合并的 serviceCallGateLua(m.ID)。
 func adminRoleGateLua() string {
 	return `do
   local auth = kong.request.get_header("authorization")
@@ -393,8 +537,16 @@ func adminRoleGateLua() string {
       local raw = ngx.decode_base64(b64)
       if raw then
         local ok, claims = pcall(function() return require("cjson").decode(raw) end)
-        if ok and claims and claims.tokenType == "access" and claims.role ~= "admin" then
-          return kong.response.exit(403, { error = "admin role required" })
+        if ok and claims then
+          if claims.tokenType == "app" then
+            return kong.response.exit(403, { error = "app token forbidden on admin route" })
+          elseif claims.tokenType == "access" then
+            if claims.role ~= "admin" then
+              return kong.response.exit(403, { error = "admin role required" })
+            end
+          elseif claims.tokenType ~= "service" then
+            return kong.response.exit(403, { error = "admin or service token required" })
+          end
         end
       end
     end
@@ -404,7 +556,7 @@ end`
 
 // revocationGateLua 吊销即时生效：auth 把 tokenId 与用户级截止写进 Redis
 // （pf:revoke:<tokenId> / pf:userkill:<userId>），网关在验签后回查。
-// 无 Redis 时返回空串——退回各服务本地验签的既有行为。返回裸 Lua（do..end 包裹）。
+// 同时覆盖直连 access token 与 service OBO 委托携带的 X-PF-User-Token。
 func revocationGateLua() string {
 	if !redisRateLimit() {
 		return ""
@@ -413,50 +565,89 @@ func revocationGateLua() string {
 	if err != nil {
 		conn = redisConn{Host: "redis", Port: 6379}
 	}
-	auth := "nil, nil"
-	if conn.Password != "" {
-		auth = fmt.Sprintf("%q, %q", conn.Password, conn.Password)
-	}
-	db := strconv.Itoa(conn.Database)
-	return fmt.Sprintf(`do
-  local authz = kong.request.get_header("authorization")
-  if authz then
-    local token = string.gsub(authz, "^Bearer%%s+", "")
-    local seg = {}
-    for s in string.gmatch(token, "[^.]+") do seg[#seg+1] = s end
-    if #seg >= 2 then
-      local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
-      local pad = #b64 %% 4
-      if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
-      local raw = ngx.decode_base64(b64)
-      local ok, claims = raw and pcall(function() return require("cjson").decode(raw) end)
-      if ok and claims and claims.tokenType == "access" then
-        local redis = require("resty.redis")
-        local red = redis:new()
-        red:set_timeouts(200, 200, 200)
-        if red:connect(%q, %d) then
-          if red:auth(%s) then
-            red:select(%s)
-            if claims.tokenId and red:exists("pf:revoke:" .. claims.tokenId) == 1 then
+	connectExpr := fmt.Sprintf("red:connect(%q, %d)", conn.Host, conn.Port)
+	dbExpr := strconv.Itoa(conn.Database)
+
+	checkBody := strings.ReplaceAll(`        red:select(__DB__)
+        for _, tc in ipairs(targets) do
+          local tid = tc.tokenId or tc.jti
+          if tid and tid ~= "" and red:exists("pf:revoke:" .. tostring(tid)) == 1 then
+            red:set_keepalive(10000, 50)
+            return kong.response.exit(401, { error = "token revoked" })
+          end
+          if tc.userId and tc.iat then
+            local cut = red:get("pf:userkill:" .. tostring(tc.userId))
+            if cut and cut ~= ngx.null and tonumber(cut) and tonumber(tc.iat) and tonumber(tc.iat) < tonumber(cut) then
               red:set_keepalive(10000, 50)
               return kong.response.exit(401, { error = "token revoked" })
             end
-            if claims.userId and claims.iat then
-              local cut = red:get("pf:userkill:" .. tostring(claims.userId))
-              if cut and cut ~= ngx.null and tonumber(cut) and claims.iat < tonumber(cut) then
-                red:set_keepalive(10000, 50)
-                return kong.response.exit(401, { error = "token revoked" })
-              end
-            end
-            red:set_keepalive(10000, 50)
-          else
-            red:close()
           end
         end
+        red:set_keepalive(10000, 50)`, "__DB__", dbExpr)
+
+	var afterConnect string
+	switch {
+	case conn.Password == "":
+		afterConnect = checkBody
+	case conn.Username == "":
+		afterConnect = fmt.Sprintf("        if red:auth(%q) then\n%s\n        else\n          red:close()\n        end",
+			conn.Password, indentLines(checkBody, "  "))
+	default:
+		afterConnect = fmt.Sprintf("        if red:auth(%q, %q) then\n%s\n        else\n          red:close()\n        end",
+			conn.Username, conn.Password, indentLines(checkBody, "  "))
+	}
+
+	r := strings.NewReplacer(
+		"__CONNECT__", connectExpr,
+		"__AFTER_CONNECT__", afterConnect,
+	)
+	return r.Replace(`do
+  local function decode_jwt_claims(raw_hdr)
+    if not raw_hdr or raw_hdr == "" then return nil end
+    local tok = string.gsub(raw_hdr, "^Bearer%s+", "")
+    local seg = {}
+    for s in string.gmatch(tok, "[^.]+") do seg[#seg+1] = s end
+    if #seg < 2 then return nil end
+    local b64 = seg[2]:gsub("-", "+"):gsub("_", "/")
+    local pad = #b64 % 4
+    if pad > 0 then b64 = b64 .. string.rep("=", 4 - pad) end
+    local raw = ngx.decode_base64(b64)
+    if not raw then return nil end
+    local ok, c = pcall(function() return require("cjson").decode(raw) end)
+    if ok and type(c) == "table" then return c end
+    return nil
+  end
+  local targets = {}
+  local claims = decode_jwt_claims(kong.request.get_header("authorization"))
+  if claims then
+    if claims.tokenType == "access" then
+      targets[#targets+1] = claims
+    elseif claims.tokenType == "service" then
+      local uclaims = decode_jwt_claims(kong.request.get_header("x-pf-user-token"))
+      if uclaims then
+        targets[#targets+1] = uclaims
       end
     end
   end
-end`, conn.Host, conn.Port, auth, db)
+  if #targets > 0 then
+    local redis = require("resty.redis")
+    local red = redis:new()
+    red:set_timeouts(200, 200, 200)
+    if __CONNECT__ then
+__AFTER_CONNECT__
+    end
+  end
+end`)
+}
+
+func indentLines(s, prefix string) string {
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if l != "" {
+			lines[i] = prefix + l
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // mergeAccessLua 把多段 access Lua 合并成一个 access 块（各段已 do..end 自包裹），
@@ -498,21 +689,11 @@ func preFunctionPhases(indent string, phases map[string]string) string {
 }
 
 // serviceCallGateLua 网关级 calls 放行（specs/025，附录 H 降级①兑现）：
-// service token 访问服务 X 必须携带 "X" 或 "X:*" 前缀 scope（scope 来源 = 清单 permissions.calls）。
-// 内含 cookie→Bearer 映射（specs/006 超集）。返回裸 Lua（do..end 包裹）。
+// service token 访问服务 X 必须携带 "X" 或 "X:*" 前缀 scope（scope 来源 = 清单 permissions.calls / optional_calls）。
+// 返回裸 Lua（do..end 包裹）。
 func serviceCallGateLua(svcID string) string {
 	return strings.ReplaceAll(`do
   local auth = kong.request.get_header("authorization")
-  if not auth then
-    local ck = kong.request.get_header("cookie")
-    if ck then
-      local t = string.match(ck, "pf_access=([^;%s]+)")
-      if t then
-        kong.service.request.set_header("authorization", "Bearer " .. t)
-        auth = kong.request.get_header("authorization")
-      end
-    end
-  end
   if auth then
     local token = string.gsub(auth, "^Bearer%s+", "")
     local seg = {}
@@ -539,11 +720,11 @@ func serviceCallGateLua(svcID string) string {
 end`, "__SVC__", svcID)
 }
 
-// protectedGateYAML 受保护路由的唯一 pre-function：合并 calls 闸门 + 吊销校验，
+// protectedGateYAML 受保护路由的唯一 pre-function：合并入口护栏 + calls 闸门 + 吊销校验，
 // 加密时再挂 header/body filter。一条路由一个实体。
 func protectedGateYAML(svcID, indent string, encrypt bool, exempt []string) string {
 	phases := map[string]string{
-		"access": mergeAccessLua(serviceCallGateLua(svcID), revocationGateLua()),
+		"access": mergeAccessLua(globalIngressLua(), serviceCallGateLua(svcID), revocationGateLua()),
 	}
 	// 加密仅在清单声明且 PF_DATA_SECRET 已配置时挂钩（沙箱无 os.getenv，密钥生成期内联）。
 	if secret := strings.TrimSpace(os.Getenv("PF_DATA_SECRET")); encrypt && secret != "" {
@@ -553,10 +734,10 @@ func protectedGateYAML(svcID, indent string, encrypt bool, exempt []string) stri
 	return preFunctionPhases(indent, phases)
 }
 
-// adminGateYAML admin 路由的唯一 pre-function：合并 role 检查 + 吊销校验。
-func adminGateYAML(indent string) string {
+// adminGateYAML admin 路由的唯一 pre-function：合并入口护栏 + service calls 校验 + role 检查 + 吊销校验。
+func adminGateYAML(svcID, indent string) string {
 	return preFunctionPhases(indent, map[string]string{
-		"access": mergeAccessLua(adminRoleGateLua(), revocationGateLua()),
+		"access": mergeAccessLua(globalIngressLua(), serviceCallGateLua(svcID), adminRoleGateLua(), revocationGateLua()),
 	})
 }
 
@@ -673,7 +854,19 @@ func serviceUpstreamTargets(svcID string) []string {
 	return targets
 }
 
-func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
+func yamlMethods(methods []string) string {
+	quoted := make([]string, len(methods))
+	for i, m := range methods {
+		quoted[i] = strconv.Quote(m)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+func renderKong(manifests []Manifest, pubPEM string, redis bool) string {
+	return renderKongWithExtraKeys(manifests, pubPEM, nil, redis)
+}
+
+func renderKongWithExtraKeys(manifests []Manifest, pubPEM string, extraKeys []extraPubKey, _ bool) string {
 	// 根站点插件（mount.website）：根路由 "/" 改指站点服务；无站点时仍指 auth 平台索引。
 	hasWebsite := false
 	for _, m := range manifests {
@@ -681,6 +874,12 @@ func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 			hasWebsite = true
 		}
 	}
+	activeKID := pubKeyID([]byte(pubPEM))
+	jwtKeyClaim := "iss"
+	if len(extraKeys) > 0 && activeKID != "" && activeKID != "unknown" {
+		jwtKeyClaim = "kid"
+	}
+
 	type upstreamGroup struct {
 		name    string
 		targets []string
@@ -715,9 +914,10 @@ func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 		b.WriteString("      - name: platform-info\n        paths: [\"/platform/info\"]\n        strip_path: true\n")
 	}
 	b.WriteString("      - name: platform-docs\n        paths: [\"/docs\"]\n        strip_path: false\n")
-	// SSO 统一管理壳：console 经网关同源挂载（specs/006）
+	// SSO 统一管理壳：console 经网关同源挂载（specs/006），并施加 60/min IP 限流
 	b.WriteString("  - name: console\n    url: http://console:8080\n    retries: 2\n    routes:\n")
-	b.WriteString("      - name: platform-console\n        paths: [\"/platform/console\"]\n        strip_path: true\n")
+	b.WriteString("      - name: platform-console\n        paths: [\"/platform/console\"]\n        strip_path: true\n        plugins:\n")
+	b.WriteString(rateLimitYAML(60, "          "))
 	// pf-ui 组件库（specs/028）：公开静态资产，全部 console/账号页同源引用
 	b.WriteString("      - name: platform-ui\n        paths: [\"/platform/ui\"]\n        strip_path: false\n")
 	for _, m := range manifests {
@@ -740,82 +940,97 @@ func renderKong(manifests []Manifest, pubPEM string, _ bool) string {
 			}
 			continue
 		}
-		for i, p := range publicPrefixes(m) {
-			fmt.Fprintf(&b, "      - name: %s-public-%d\n        paths: [\"%s\"]\n        strip_path: %v\n", m.ID, i, p, m.Mount.StripPath)
+		for i, spec := range publicRouteSpecs(m) {
+			fmt.Fprintf(&b, "      - name: %s-public-%d\n        paths: [%s]\n", m.ID, i, yamlPath(spec.KongPath))
+			if len(spec.Methods) > 0 {
+				fmt.Fprintf(&b, "        methods: %s\n", yamlMethods(spec.Methods))
+			}
+			fmt.Fprintf(&b, "        strip_path: %v\n", m.Mount.StripPath)
+			if m.Limits.RatePerMinute > 0 {
+				b.WriteString("        plugins:\n")
+				b.WriteString(rateLimitYAML(m.Limits.RatePerMinute, "          "))
+			}
 		}
 		// 开放平台路由（specs/009）：更具体的路径 + 方法，优先于 -protected 命中
 		for i, o := range m.OpenAPI {
 			fmt.Fprintf(&b, "      - name: %s-open-%d\n        paths: [%s]\n        methods: [\"%s\"]\n        strip_path: %v\n",
 				m.ID, i, yamlPath(o.KongPath()), o.Method(), m.Mount.StripPath)
 			b.WriteString("        plugins:\n")
-			b.WriteString("          - name: jwt\n            config: { key_claim_name: iss, claims_to_verify: [\"exp\"] }\n")
-			b.WriteString(openScopeGateYAML(o.Scope, "          "))
+			b.WriteString(jwtPluginYAML("          ", jwtKeyClaim))
+			b.WriteString(openScopeGateYAML(m.ID, o.Scope, "          "))
 			b.WriteString(rateLimitByAppYAML(60, "          "))
 		}
-		// L2：admin_routes 单独成路由，网关强制 role=admin（比 -protected 更具体，优先命中）
+		// L2：admin_routes 单独成路由，网关强制 role=admin / 受权 service（高于 public_routes 与 -protected 优先命中）
 		for i, route := range m.Mount.AdminRoutes {
 			fields := strings.Fields(route)
-			method, rel := "", fields[len(fields)-1]
-			if len(fields) == 2 {
-				method = strings.ToUpper(fields[0])
+			if len(fields) == 0 {
+				continue
 			}
-			full := strings.TrimSuffix(m.Mount.Path+strings.TrimSuffix(strings.TrimSuffix(rel, "/*"), "/"), "/")
-			fmt.Fprintf(&b, "      - name: %s-admin-%d\n        paths: [\"%s\"]\n", m.ID, i, full)
-			if method != "" && method != "*" {
-				fmt.Fprintf(&b, "        methods: [\"%s\"]\n", method)
+			var methods []string
+			rel := fields[len(fields)-1]
+			if len(fields) >= 2 {
+				methods = expandRouteMethods(fields[0])
+			}
+			kp := boundaryKongPath(m.Mount.Path, rel)
+			fmt.Fprintf(&b, "      - name: %s-admin-%d\n        paths: [%s]\n        regex_priority: 100\n", m.ID, i, yamlPath(kp))
+			if len(methods) > 0 {
+				fmt.Fprintf(&b, "        methods: %s\n", yamlMethods(methods))
 			}
 			fmt.Fprintf(&b, "        strip_path: %v\n        plugins:\n", m.Mount.StripPath)
-			b.WriteString("          - name: jwt\n            config: { key_claim_name: iss, claims_to_verify: [\"exp\"] }\n")
-			b.WriteString(adminGateYAML("          "))
+			b.WriteString(jwtPluginYAML("          ", jwtKeyClaim))
+			b.WriteString(adminGateYAML(m.ID, "          "))
+			if m.Limits.RatePerMinute > 0 {
+				b.WriteString(rateLimitYAML(m.Limits.RatePerMinute, "          "))
+			}
 		}
 		fmt.Fprintf(&b, "      - name: %s-protected\n        paths: [\"%s\"]\n        strip_path: %v\n", m.ID, m.Mount.Path, m.Mount.StripPath)
 		if m.Auth.Required || m.Limits.RatePerMinute > 0 {
 			b.WriteString("        plugins:\n")
 		}
 		if m.Auth.Required {
-			b.WriteString("          - name: jwt\n            config: { key_claim_name: iss, claims_to_verify: [\"exp\"] }\n")
-			// 一条路由只挂一个 pre-function：calls 闸门 + 吊销校验（+ 可选加密）合并
+			b.WriteString(jwtPluginYAML("          ", jwtKeyClaim))
+			// 一条路由只挂一个 pre-function：入口护栏 + calls 闸门 + 吊销校验（+ 可选加密）合并
 			b.WriteString(protectedGateYAML(m.ID, "          ", m.Crypto.EncryptResponse, m.Crypto.Exempt))
 		}
 		if m.Limits.RatePerMinute > 0 {
 			b.WriteString(rateLimitYAML(m.Limits.RatePerMinute, "          "))
 		}
 	}
-	// SSO：全局 pre-function，无 Authorization 但有 pf_access Cookie 时补 Bearer（specs/006）
-	b.WriteString(`
-# 全局 pre-function：cookie pf_access → Authorization: Bearer（SSO，specs/006）
-plugins:
-  - name: pre-function
-    config:
-      access:
-        - |
-          local h = kong.request.get_header("authorization")
-          if not h then
-            local ck = kong.request.get_header("cookie")
-            if ck then
-              local t = string.match(ck, "pf_access=([^;%s]+)")
-              if t then kong.service.request.set_header("authorization", "Bearer " .. t) end
-            end
-          end
-  # 计量（specs/013）：结构化 JSON 访问日志到 stdout，含 app key / request id / route / status
-  # 由 promtail 采集进 Loki。log serializer 自带 request.headers，promtail 侧提取 X-PF-App-Key。
+	// 全局入口护栏（路径防穿越 + X-PF-App-Key 入站清洗 + 带 CSRF 防护的 pf_access Cookie→Bearer）
+	b.WriteString("\n# 全局 pre-function：防路径穿越 + 清洗伪造 X-PF-App-Key + 安全 Cookie→Bearer（SSO，specs/006）\nplugins:\n")
+	b.WriteString(preFunctionYAML("  ", globalIngressLua()))
+	b.WriteString(`  # 计量（specs/013）：结构化 JSON 访问日志到 stdout，含受信任 app key / request id / route / status
+  # 仅记录网关验签授权后写入 kong.ctx.shared.pf_app_key 的真实凭据，彻底阻断客户端伪造请求头消耗配额。
   - name: file-log
     config:
       path: /dev/stdout
       custom_fields_by_lua:
-        pf_app_key: "return kong.request.get_header('x-pf-app-key') or ''"
+        pf_app_key: "return kong.ctx.shared.pf_app_key or ''"
         pf_request_id: "return kong.request.get_header('x-request-id') or kong.ctx.shared.request_id or ''"
 
-# jwt 插件按 iss=pf-auth 匹配此 consumer，RS256 公钥验签（私钥仅 auth 持有）
+# jwt 插件按 iss=pf-auth（轮换窗口期按 kid）匹配此 consumer，RS256 公钥验签（私钥仅 auth 持有）
 consumers:
   - username: pf-auth-issuer
     jwt_secrets:
-      - key: pf-auth
-        algorithm: RS256
-        rsa_public_key: |
 `)
-	for _, line := range strings.Split(strings.TrimRight(pubPEM, "\n"), "\n") {
-		b.WriteString("          " + line + "\n")
+	writeJWTSecret := func(keyName, pemText string) {
+		fmt.Fprintf(&b, "      - key: %s\n        algorithm: RS256\n        rsa_public_key: |\n", keyName)
+		for _, line := range strings.Split(strings.TrimRight(pemText, "\n"), "\n") {
+			b.WriteString("          " + line + "\n")
+		}
+	}
+	emittedKeys := map[string]bool{"pf-auth": true}
+	writeJWTSecret("pf-auth", pubPEM)
+	if len(extraKeys) > 0 && activeKID != "" && activeKID != "unknown" && !emittedKeys[activeKID] {
+		emittedKeys[activeKID] = true
+		writeJWTSecret(activeKID, pubPEM)
+	}
+	for _, ek := range extraKeys {
+		if ek.KID == "" || emittedKeys[ek.KID] {
+			continue
+		}
+		emittedKeys[ek.KID] = true
+		writeJWTSecret(ek.KID, ek.PEM)
 	}
 	if len(upstreams) > 0 {
 		b.WriteString("\n# 多机无 K8s 部署时的上游实例池与被动熔断探活（由 *_UPSTREAMS 自动生成）\nupstreams:\n")

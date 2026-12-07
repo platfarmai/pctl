@@ -62,6 +62,33 @@ func validatePermissionDecls(manifests []Manifest) []string {
 					fmt.Sprintf("%s: 服务 %s 未在 exposes.scopes 声明 %q", m.ID, target, scope))
 			}
 		}
+
+		for _, call := range m.Permissions.OptionalCalls {
+			match := callRE.FindStringSubmatch(call)
+			if match == nil {
+				problems = append(problems,
+					fmt.Sprintf("%s: permissions.optional_calls %q 格式必须为 <svc-id>:<scope>", m.ID, call))
+				continue
+			}
+			target, scope := match[1], match[2]
+			scopes, ok := exposed[target]
+			if !ok {
+				// 松耦合可选协同依赖：目标服务未安装或不存在时静默跳过，保障插件可 100% 独立运行
+				continue
+			}
+			if !scopes[scope] {
+				problems = append(problems,
+					fmt.Sprintf("%s: optional_calls 引用的服务 %s 未在 exposes.scopes 声明 %q", m.ID, target, scope))
+			}
+		}
+
+		for _, tool := range m.MCPTools {
+			sc := tool.EffectiveScope(m.ID)
+			if sc != "" && !exposed[m.ID][sc] {
+				problems = append(problems,
+					fmt.Sprintf("%s: mcp_tools[%s] scope %q 未在 exposes.scopes 声明", m.ID, tool.Name, sc))
+			}
+		}
 	}
 	return problems
 }

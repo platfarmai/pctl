@@ -56,6 +56,13 @@ if (!location.pathname.endsWith('/')) {
         <label for="p">密码</label>
         <input id="p" placeholder="密码" type="password" autocomplete="current-password">
       </div>
+      <div id="totp-field" class="pf-field" hidden>
+        <label for="totpCode">双因素动态码（TOTP）</label>
+        <input id="totpCode" placeholder="6 位动态验证码（可选）" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+      </div>
+      <div class="text-right text-[12px]">
+        <a id="totp-toggle" class="pf-link" href="#" onclick="event.preventDefault(); $('totp-field').hidden = false; this.hidden = true; $('totpCode').focus();">已开启 2FA 动态码？</a>
+      </div>
       <pf-button variant="primary" onclick="login()">登录（需 admin 角色）</pf-button>
       <div id="msg" class="min-h-5 text-[13px] text-danger"></div>
     </form>
@@ -138,11 +145,25 @@ const api = async (path, opts = {}) => {
 async function login() {
   $('msg').textContent = '';
   try {
+    const totpCode = ($('totpCode') && $('totpCode').value ? $('totpCode').value : '').trim();
+    const payload = { Username: $('u').value, Password: $('p').value };
+    if (totpCode) {
+      payload.totpCode = totpCode;
+      payload.totp = totpCode;
+    }
     const r = await fetch('login', { method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ Username: $('u').value, Password: $('p').value }) });
+      body: JSON.stringify(payload) });
     const body = await r.json();
-    if (!r.ok) throw new Error(body.error || '登录失败');
+    if (!r.ok) {
+      if (body && body.mfaRequired) {
+        $('totp-field').hidden = false;
+        if ($('totp-toggle')) $('totp-toggle').hidden = true;
+        $('totpCode').focus();
+        throw new Error('该账号已开启双因素认证，请输入 6 位动态码');
+      }
+      throw new Error(body.error || '登录失败');
+    }
     enter();
   } catch (e) { $('msg').textContent = e.message; }
 }
@@ -313,6 +334,8 @@ async function openMarketDetail(id) {
     const m = ver.manifest || {};
     const perms = m.permissions || {};
     const calls = (perms.calls || []).join(', ') || '无';
+    const optionalCalls = (perms.optional_calls || []).join(', ') || '无';
+    const mcpNote = perms.calls_mcp_catalog ? '（含动态汇聚全集群 MCP 工具）' : '';
     const egress = (perms.egress || []).join(', ') || '断外网隔离（无出网）';
     const identity = perms.needs_identity ? '需要读取登录用户身份（RS256 公钥）' : '不需要用户身份';
     const cmd = `pctl market install ${entry.id}${ver.version ? '@' + ver.version : ''}`;
@@ -326,7 +349,8 @@ async function openMarketDetail(id) {
       <div class="pf-kv">
         <div><span class="pf-muted">镜像与锁定 Digest：</span><code class="pf-code">${esc(ver.image || '-')}@${esc((ver.digest || '').slice(0, 23))}...</code></div>
         <div><span class="pf-muted">身份权限：</span>${esc(identity)}</div>
-        <div><span class="pf-muted">跨服务调用 (calls)：</span><code class="pf-code">${esc(calls)}</code></div>
+        <div><span class="pf-muted">必需服务调用 (calls)：</span><code class="pf-code">${esc(calls)}</code>${esc(mcpNote)}</div>
+        <div><span class="pf-muted">可选协同调用 (optional_calls)：</span><code class="pf-code">${esc(optionalCalls)}</code></div>
         <div><span class="pf-muted">外网白名单 (egress)：</span><code class="pf-code">${esc(egress)}</code></div>
       </div>
       <div>

@@ -16,112 +16,115 @@ import (
 // Manifest：service.yaml（第一方）/ plugin.yaml（第三方，超集）的类型化表示。
 // 契约见 docs/architecture-v2.md §3 + 附录 H.1。
 type Manifest struct {
-	SpecVersion string `yaml:"manifest"` // 权限声明规范版本（specs/003）；空 = v1
-	ID          string `yaml:"id"`
-	Version     string `yaml:"version"`
-	Lang        string `yaml:"lang"`
-	Trust       string `yaml:"trust"` // ""/first-party | third-party
+	SpecVersion string `yaml:"manifest,omitempty" json:"manifest,omitempty"` // 权限声明规范版本（specs/003）；空 = v1
+	ID          string `yaml:"id" json:"id"`
+	Version     string `yaml:"version,omitempty" json:"version,omitempty"`
+	Lang        string `yaml:"lang,omitempty" json:"lang,omitempty"`
+	Trust       string `yaml:"trust,omitempty" json:"trust,omitempty"` // ""/first-party | third-party
 	Source      struct {
-		Type   string `yaml:"type"` // build（默认）| image
-		Image  string `yaml:"image"`
-		Digest string `yaml:"digest"`
-	} `yaml:"source"`
+		Type   string `yaml:"type,omitempty" json:"type,omitempty"` // build（默认）| image
+		Image  string `yaml:"image,omitempty" json:"image,omitempty"`
+		Digest string `yaml:"digest,omitempty" json:"digest,omitempty"`
+	} `yaml:"source,omitempty" json:"source,omitempty"`
 	Mount struct {
-		Path         string   `yaml:"path"`
-		StripPath    bool     `yaml:"strip_path"`
-		PublicRoutes []string `yaml:"public_routes"`
-		AdminRoutes  []string `yaml:"admin_routes"`
+		Path         string   `yaml:"path" json:"path"`
+		StripPath    bool     `yaml:"strip_path,omitempty" json:"strip_path,omitempty"`
+		PublicRoutes []string `yaml:"public_routes,omitempty" json:"public_routes,omitempty"`
+		AdminRoutes  []string `yaml:"admin_routes,omitempty" json:"admin_routes,omitempty"`
 		// Website 根站点插件（企业官网等）：mount.path 必须为 "/"，全站公开、免认证，
 		// 网关根路由改指该服务（替代 auth 的平台索引）。每实例至多一个。
-		Website bool `yaml:"website"`
+		Website bool `yaml:"website,omitempty" json:"website,omitempty"`
 		// BrowserPages 仅根站点可用：浏览器（Accept 含 text/html）访问这些平台保留路径时
 		// 交给站点渲染成页面；程序调用（Accept 不含 text/html）仍由 auth 返回 JSON。
 		// 可选值见 websiteBrowserPages。不声明则这些路径只有 JSON。
-		BrowserPages []string `yaml:"browser_pages"`
-	} `yaml:"mount"`
+		BrowserPages []string `yaml:"browser_pages,omitempty" json:"browser_pages,omitempty"`
+	} `yaml:"mount" json:"mount"`
 	Auth struct {
-		Required            bool     `yaml:"required"`
-		AcceptServiceTokens []string `yaml:"accept_service_tokens"`
-	} `yaml:"auth"`
+		Required            bool     `yaml:"required" json:"required"`
+		AcceptServiceTokens []string `yaml:"accept_service_tokens,omitempty" json:"accept_service_tokens,omitempty"`
+	} `yaml:"auth" json:"auth"`
 	// Crypto 响应加密（附录 F）：网关对匹配响应做 AES-GCM，默认关。
 	Crypto struct {
-		EncryptResponse bool     `yaml:"encrypt_response"`
-		Exempt          []string `yaml:"exempt"`
-	} `yaml:"crypto"`
+		EncryptResponse bool     `yaml:"encrypt_response,omitempty" json:"encrypt_response,omitempty"`
+		Exempt          []string `yaml:"exempt,omitempty" json:"exempt,omitempty"`
+	} `yaml:"crypto,omitempty" json:"crypto,omitempty"`
 	Permissions struct {
-		NeedsIdentity bool     `yaml:"needs_identity"`
-		Calls         []string `yaml:"calls"`
-		Egress        []string `yaml:"egress"`
-	} `yaml:"permissions"`
+		NeedsIdentity   bool     `yaml:"needs_identity,omitempty" json:"needs_identity,omitempty"`
+		Calls           []string `yaml:"calls,omitempty" json:"calls,omitempty"`
+		OptionalCalls   []string `yaml:"optional_calls,omitempty" json:"optional_calls,omitempty"`
+		CallsMCPCatalog bool     `yaml:"calls_mcp_catalog,omitempty" json:"calls_mcp_catalog,omitempty"`
+		Egress          []string `yaml:"egress,omitempty" json:"egress,omitempty"`
+	} `yaml:"permissions,omitempty" json:"permissions,omitempty"`
 	Limits struct {
-		RatePerMinute int `yaml:"rate_per_minute"`
-	} `yaml:"limits"`
+		RatePerMinute int `yaml:"rate_per_minute,omitempty" json:"rate_per_minute,omitempty"`
+	} `yaml:"limits,omitempty" json:"limits,omitempty"`
 	Resources struct {
-		Memory string `yaml:"memory"`
-		Cpus   string `yaml:"cpus"`
-	} `yaml:"resources"`
+		Memory string `yaml:"memory,omitempty" json:"memory,omitempty"`
+		Cpus   string `yaml:"cpus,omitempty" json:"cpus,omitempty"`
+	} `yaml:"resources,omitempty" json:"resources,omitempty"`
 	Runtime struct {
-		Port   int    `yaml:"port"`
-		Health string `yaml:"health"`
+		Port   int    `yaml:"port" json:"port"`
+		Health string `yaml:"health,omitempty" json:"health,omitempty"`
 		// Healthcheck 探活方式：""/pid（默认，任何镜像可用）| http（需镜像自带 wget）| none
-		Healthcheck   string   `yaml:"healthcheck"`
-		DrainSeconds  int      `yaml:"drain_seconds"` // SIGTERM 优雅上限，默认 25（specs/005）
-		OutboundProxy string   `yaml:"outbound_proxy"` // "" | optional | required（第一方服务按需接入统一出网代理）
-		ExtraNetworks []string `yaml:"extra_networks"` // 第一方服务受控附加网络（如 ai-worker-net）
-		Env           []string `yaml:"env"`
-	} `yaml:"runtime"`
+		Healthcheck   string   `yaml:"healthcheck,omitempty" json:"healthcheck,omitempty"`
+		DrainSeconds  int      `yaml:"drain_seconds,omitempty" json:"drain_seconds,omitempty"` // SIGTERM 优雅上限，默认 25（specs/005）
+		OutboundProxy string   `yaml:"outbound_proxy,omitempty" json:"outbound_proxy,omitempty"` // "" | optional | required（第一方服务按需接入统一出网代理）
+		ExtraNetworks []string `yaml:"extra_networks,omitempty" json:"extra_networks,omitempty"` // 第一方服务受控附加网络（如 ai-worker-net）
+		Env           []string `yaml:"env,omitempty" json:"env,omitempty"`
+	} `yaml:"runtime" json:"runtime"`
 	Data struct {
-		Database    string `yaml:"database"`
-		Schema      string `yaml:"schema"`       // 可选独立 Schema 名（默认自动由 id 派生，如 svc_oauth）
-		TablePrefix string `yaml:"table_prefix"` // 可选表前缀（specs/007）；空=不加，否则须 ^[a-z][a-z0-9_]*_$
-	} `yaml:"data"`
+		Database    string `yaml:"database,omitempty" json:"database,omitempty"`
+		Schema      string `yaml:"schema,omitempty" json:"schema,omitempty"`             // 可选独立 Schema 名（默认自动由 id 派生，如 svc_oauth）
+		TablePrefix string `yaml:"table_prefix,omitempty" json:"table_prefix,omitempty"` // 可选表前缀（specs/007）；空=不加，否则须 ^[a-z][a-z0-9_]*_$
+	} `yaml:"data,omitempty" json:"data,omitempty"`
 	Roles struct { // ② 我定义什么角色给用户（specs/003；语义永远在服务代码）
-		Vocabulary []NamedDecl `yaml:"vocabulary"`
-		Bootstrap  string      `yaml:"bootstrap"` // 仅允许 platform-admin=<role>
-	} `yaml:"roles"`
+		Vocabulary []NamedDecl `yaml:"vocabulary,omitempty" json:"vocabulary,omitempty"`
+		Bootstrap  string      `yaml:"bootstrap,omitempty" json:"bootstrap,omitempty"` // 仅允许 platform-admin=<role>
+	} `yaml:"roles,omitempty" json:"roles,omitempty"`
 	Exposes struct { // ③ 我暴露什么 scope 给其它服务（calls 的校验目标）
-		Scopes []NamedDecl `yaml:"scopes"`
-	} `yaml:"exposes"`
-	OpenAPI  []OpenRoute   `yaml:"open_api"`  // 开放平台路由→scope 映射（specs/009）
-	MCPTools []MCPToolDecl `yaml:"mcp_tools"` // Agent Mesh / MCP 工具契约声明（零 Sidecar 自动汇聚）
+		Scopes []NamedDecl `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	} `yaml:"exposes,omitempty" json:"exposes,omitempty"`
+	OpenAPI  []OpenRoute   `yaml:"open_api,omitempty" json:"open_api,omitempty"`   // 开放平台路由→scope 映射（specs/009）
+	MCPTools []MCPToolDecl `yaml:"mcp_tools,omitempty" json:"mcp_tools,omitempty"` // Agent Mesh / MCP 工具契约声明（零 Sidecar 自动汇聚）
 	Docs     struct {      // 可选：服务自己的 OpenAPI 文档地址，聚合进网关 /docs
-			OpenAPI string `yaml:"openapi"`
-		} `yaml:"docs"`
-		AdminUI struct { // 可嵌入的管理后台入口（specs/006）
-		Path  string `yaml:"path"`  // 相对 mount.path，如 /console
-		Embed bool   `yaml:"embed"` // 允许被平台壳 iframe 嵌入
-		Title string `yaml:"title"` // 壳里显示的名字
-		Icon  string `yaml:"icon"`  // 可选图标 key
-	} `yaml:"admin_ui"`
+		OpenAPI string `yaml:"openapi,omitempty" json:"openapi,omitempty"`
+	} `yaml:"docs,omitempty" json:"docs,omitempty"`
+	AdminUI struct { // 可嵌入的管理后台入口（specs/006）
+		Path  string `yaml:"path,omitempty" json:"path,omitempty"`   // 相对 mount.path，如 /console
+		Embed bool   `yaml:"embed,omitempty" json:"embed,omitempty"` // 允许被平台壳 iframe 嵌入
+		Title string `yaml:"title,omitempty" json:"title,omitempty"` // 壳里显示的名字
+		Icon  string `yaml:"icon,omitempty" json:"icon,omitempty"`   // 可选图标 key
+	} `yaml:"admin_ui,omitempty" json:"admin_ui,omitempty"`
 	Test struct {
-		Command string `yaml:"command"`
-		Extra   string `yaml:"extra"` // 业务自有测试命令，check --e2e 在三件套之后执行
-	} `yaml:"test"`
+		Command string `yaml:"command,omitempty" json:"command,omitempty"`
+		Extra   string `yaml:"extra,omitempty" json:"extra,omitempty"` // 业务自有测试命令，check --e2e 在三件套之后执行
+	} `yaml:"test,omitempty" json:"test,omitempty"`
 
-	Dir  string `yaml:"-"` // 清单所在目录
-	Root string `yaml:"-"` // 运行目录，用于把 Dir 算成相对的构建上下文
+	Dir  string `yaml:"-" json:"-"` // 清单所在目录
+	Root string `yaml:"-" json:"-"` // 运行目录，用于把 Dir 算成相对的构建上下文
 }
 
 // NamedDecl 角色/scope 声明：name 给机器，desc 给通用 UI 与市场弹窗渲染。
 type NamedDecl struct {
-	Name string `yaml:"name"`
-	Desc string `yaml:"desc"`
+	Name string `yaml:"name" json:"name"`
+	Desc string `yaml:"desc,omitempty" json:"desc,omitempty"`
 }
 
 // OpenRoute 开放平台路由声明（specs/009）：route 如 "GET /api/demo/data"，scope 须在 exposes.scopes。
 type OpenRoute struct {
-	Route string `yaml:"route"`
-	Scope string `yaml:"scope"`
+	Route string `yaml:"route" json:"route"`
+	Scope string `yaml:"scope" json:"scope"`
 }
 
 // MCPToolDecl Agent Mesh 工具声明：允许服务或插件向 svc-mesh / MCP 客户端自描述可调用能力与高危审批要求。
 type MCPToolDecl struct {
 	Name             string         `yaml:"name" json:"name"`
-	Desc             string         `yaml:"desc" json:"desc"`
+	Desc             string         `yaml:"desc,omitempty" json:"desc,omitempty"`
 	Route            string         `yaml:"route" json:"route"`
-	Scope            string         `yaml:"scope" json:"scope"`
-	ApprovalRequired bool           `yaml:"approval_required" json:"approvalRequired"`
-	InputSchema      map[string]any `yaml:"input_schema,omitempty" json:"inputSchema,omitempty"`
+	Scope            string         `yaml:"scope,omitempty" json:"scope,omitempty"`
+	RequiredScope    string         `yaml:"required_scope,omitempty" json:"-"`
+	ApprovalRequired bool           `yaml:"approval_required,omitempty" json:"approval_required,omitempty"`
+	InputSchema      map[string]any `yaml:"input_schema,omitempty" json:"input_schema,omitempty"`
 }
 
 func (t MCPToolDecl) Method() string {
@@ -138,6 +141,55 @@ func (t MCPToolDecl) Path() string {
 		return ""
 	}
 	return f[len(f)-1]
+}
+
+// EffectiveScope 返回工具声明的有效本地 scope 名（支持 required_scope 别名及可选 <svc-id>: 前缀剥离）。
+func (t MCPToolDecl) EffectiveScope(svcID string) string {
+	s := strings.TrimSpace(t.Scope)
+	if s == "" {
+		s = strings.TrimSpace(t.RequiredScope)
+	}
+	if svcID != "" && strings.HasPrefix(s, svcID+":") {
+		s = strings.TrimPrefix(s, svcID+":")
+	}
+	return s
+}
+
+// NormalizedPath 归一化 MCP 工具路由路径：若路径以 "/" 开头且尚未包含 mount.path 前缀，则自动补全 mount.path。
+func (t MCPToolDecl) NormalizedPath(mountPath string) string {
+	p := t.Path()
+	if !strings.HasPrefix(p, "/") {
+		return p
+	}
+	base := strings.TrimRight(strings.TrimSpace(mountPath), "/")
+	if base == "" {
+		return p
+	}
+	if p != base && !strings.HasPrefix(p, base+"/") {
+		return base + p
+	}
+	return p
+}
+
+func normalizeManifest(m *Manifest) {
+	if m == nil {
+		return
+	}
+	for i := range m.MCPTools {
+		if strings.TrimSpace(m.MCPTools[i].Scope) == "" && strings.TrimSpace(m.MCPTools[i].RequiredScope) != "" {
+			m.MCPTools[i].Scope = m.MCPTools[i].EffectiveScope(m.ID)
+		} else if m.MCPTools[i].Scope != "" {
+			m.MCPTools[i].Scope = m.MCPTools[i].EffectiveScope(m.ID)
+		}
+		if norm := m.MCPTools[i].NormalizedPath(m.Mount.Path); norm != "" && norm != m.MCPTools[i].Path() {
+			f := strings.Fields(m.MCPTools[i].Route)
+			if len(f) == 2 {
+				m.MCPTools[i].Route = strings.ToUpper(f[0]) + " " + norm
+			} else {
+				m.MCPTools[i].Route = norm
+			}
+		}
+	}
 }
 
 // Method 返回 route 的 HTTP 方法（默认 GET）。
@@ -284,6 +336,7 @@ func loadManifestFile(path string) (Manifest, error) {
 		return m, fmt.Errorf("parse %s: %w", path, err)
 	}
 	m.Dir = filepath.Dir(path)
+	normalizeManifest(&m)
 	return m, nil
 }
 
@@ -380,7 +433,7 @@ func validateManifests(manifests []Manifest) error {
 		}
 		for _, tool := range m.MCPTools {
 			tName := strings.TrimSpace(tool.Name)
-			tPath := tool.Path()
+			tPath := tool.NormalizedPath(m.Mount.Path)
 			switch {
 			case !toolNameRE.MatchString(tName):
 				problems = append(problems, fmt.Sprintf("%s: mcp_tools.name %q 非法（须字母开头 2..64 位字母数字_.-）", m.ID, tName))
@@ -389,7 +442,7 @@ func validateManifests(manifests []Manifest) error {
 			default:
 				seenTool[tName] = m.ID
 			}
-			if tPath == "" || (!m.Mount.Website && !strings.HasPrefix(tPath, m.Mount.Path)) {
+			if tPath == "" || strings.Contains(tPath, "..") || (!m.Mount.Website && !strings.HasPrefix(tPath, m.Mount.Path)) {
 				problems = append(problems, fmt.Sprintf("%s: mcp_tools[%s].route %q 路径必须位于 %s 下", m.ID, tName, tool.Route, m.Mount.Path))
 			}
 		}
@@ -412,19 +465,154 @@ func validateManifests(manifests []Manifest) error {
 	return nil
 }
 
-func publicPrefixes(m Manifest) []string {
+// EffectiveCalls 汇总本服务在当前已安装清单集合下实际生效的跨服务调用授权（calls + 已安装的 optional_calls + 动态 MCP 目录）。
+func (m Manifest) EffectiveCalls(all []Manifest) []string {
+	installed := map[string]bool{}
+	for _, x := range all {
+		if x.ID != "" {
+			installed[x.ID] = true
+		}
+	}
 	seen := map[string]bool{}
 	var out []string
+	add := func(c string) {
+		c = strings.TrimSpace(c)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	for _, c := range m.Permissions.Calls {
+		add(c)
+	}
+	for _, c := range m.Permissions.OptionalCalls {
+		target, _, ok := strings.Cut(strings.TrimSpace(c), ":")
+		if ok && installed[target] {
+			add(c)
+		}
+	}
+	if m.Permissions.CallsMCPCatalog {
+		for _, e := range mcpCatalog(all) {
+			if e.Scope != "" {
+				add(e.Scope)
+			}
+		}
+	}
+	return out
+}
+
+// ConsumesMCPCatalog 判断服务是否消费全局 MCP 工具目录（声明了 calls_mcp_catalog 或环境变量 PF_MCP_CATALOG / PF_MCP_CATALOG_FILE）。
+func (m Manifest) ConsumesMCPCatalog() bool {
+	if m.Permissions.CallsMCPCatalog {
+		return true
+	}
+	for _, v := range m.Runtime.Env {
+		if v == "PF_MCP_CATALOG" || v == "PF_MCP_CATALOG_FILE" {
+			return true
+		}
+	}
+	return false
+}
+
+// boundaryKongPath 生成严格按路径段边界匹配的 Kong 3.x 正则路径（`~^/api/foo/bar(/.*)?$`），
+// 防止 `/account` 前缀误命中 `/account_admin`。
+func boundaryKongPath(mountPath, rel string) string {
+	base := strings.TrimRight(strings.TrimSpace(mountPath), "/")
+	p := strings.TrimSpace(rel)
+	if base != "" && (p == base || strings.HasPrefix(p, base+"/")) {
+		p = strings.TrimPrefix(p, base)
+	}
+	p = strings.TrimSuffix(p, "/*")
+	p = strings.TrimSuffix(p, "/")
+	full := base
+	if p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		full = base + p
+	}
+	if full == "" {
+		full = "/"
+	}
+	segs := strings.Split(full, "/")
+	for i, s := range segs {
+		if s == "*" {
+			segs[i] = "[^/]+"
+		} else {
+			segs[i] = regexp.QuoteMeta(s)
+		}
+	}
+	return "~^" + strings.Join(segs, "/") + "(/.*)?$"
+}
+
+func expandRouteMethods(raw string) []string {
+	raw = strings.TrimSpace(strings.ToUpper(raw))
+	if raw == "" || raw == "*" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(m string) {
+		if m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "*" {
+			return nil
+		}
+		add(part)
+		if part == "GET" {
+			add("HEAD")
+		}
+	}
+	return out
+}
+
+type publicRouteSpec struct {
+	KongPath string
+	Methods  []string // nil = 允许全部 HTTP 方法
+}
+
+func publicRouteSpecs(m Manifest) []publicRouteSpec {
+	idxByPath := map[string]int{}
+	var out []publicRouteSpec
 	for _, r := range m.Mount.PublicRoutes {
 		fields := strings.Fields(r)
-		p := fields[len(fields)-1]
-		p = strings.TrimSuffix(p, "/*")
-		p = strings.TrimSuffix(p, "/")
-		full := m.Mount.Path + p
-		if !seen[full] {
-			seen[full] = true
-			out = append(out, full)
+		if len(fields) == 0 {
+			continue
 		}
+		var methods []string
+		rel := fields[len(fields)-1]
+		if len(fields) >= 2 {
+			methods = expandRouteMethods(fields[0])
+		}
+		kp := boundaryKongPath(m.Mount.Path, rel)
+		if idx, exists := idxByPath[kp]; exists {
+			if out[idx].Methods == nil || methods == nil {
+				out[idx].Methods = nil
+			} else {
+				for _, mth := range methods {
+					if !slices.Contains(out[idx].Methods, mth) {
+						out[idx].Methods = append(out[idx].Methods, mth)
+					}
+				}
+			}
+			continue
+		}
+		idxByPath[kp] = len(out)
+		out = append(out, publicRouteSpec{KongPath: kp, Methods: methods})
+	}
+	return out
+}
+
+func publicPrefixes(m Manifest) []string {
+	specs := publicRouteSpecs(m)
+	out := make([]string, 0, len(specs))
+	for _, s := range specs {
+		out = append(out, s.KongPath)
 	}
 	return out
 }

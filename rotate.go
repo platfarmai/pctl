@@ -1,6 +1,6 @@
 // pctl rotate-keys：RS256 签名密钥重叠轮换。
 // 新密钥立即成为签发密钥；旧公钥保留在 JWKS（.keys/jwks-extra/）一个 access TTL，
-// 在途 token 继续可验。网关只认单把公钥，所以轮换后必须重新 sync + 重启 gateway 才会切验签。
+// pctl sync / reload 会将现用公钥与 jwks-extra/*.pub 一并同步至 Kong jwt_secrets（按 kid 验签），确保在途 token 零中断。
 package main
 
 import (
@@ -80,7 +80,7 @@ func runRotateKeys(root string) error {
 	}
 
 	fmt.Printf("已轮换签名密钥。旧公钥保留至 .keys/jwks-extra/%s.pub（在途 token 仍可验）。\n", stamp)
-	fmt.Println("下一步：pctl sync && docker compose up -d auth gateway，然后重启各服务以加载新公钥。")
+	fmt.Println("下一步：pctl reload && docker compose up -d auth，然后按需滚动重启各服务加载新公钥。")
 	fmt.Println("确认无在途旧 token 后删除 .keys/jwks-extra 与 .keys/retired。")
 	return nil
 }
