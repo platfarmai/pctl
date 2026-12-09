@@ -65,6 +65,10 @@ func reportSDKDrift(root string) {
 			if m.IsThirdParty() || m.Dir == "" || strings.ToLower(strings.TrimSpace(m.Lang)) != lang {
 				continue
 			}
+			if lang == "go" {
+				reportGoSDKSubpkgDrift(root, m)
+				continue
+			}
 			stagedPath := filepath.Join(m.Dir, spec.stagedRel)
 			sb, errS := os.ReadFile(stagedPath)
 			if errS != nil {
@@ -75,5 +79,52 @@ func reportSDKDrift(root string) {
 					m.ID, spec.stagedRel, spec.canonRel)
 			}
 		}
+	}
+}
+
+// reportGoSDKSubpkgDrift 遍历 sdk/go/* 全部子包（pfauth、pform、pfinertia、pfclient、pfnet、pfcrypto、metrics、otelx），
+// 比对所有非测试源码与 go.mod 的 SHA-256，防止仅校验 pfauth.go 而漏掉其它 Go SDK 子包漂移。
+func reportGoSDKSubpkgDrift(root string, m Manifest) {
+	goSDKRoot := filepath.Join(root, "sdk", "go")
+	pkgs, err := os.ReadDir(goSDKRoot)
+	if err != nil {
+		return
+	}
+	for _, pkg := range pkgs {
+		if !pkg.IsDir() || strings.HasPrefix(pkg.Name(), ".") {
+			continue
+		}
+		pkgSrc := filepath.Join(goSDKRoot, pkg.Name())
+		pkgDst := filepath.Join(m.Dir, "sdk", pkg.Name())
+		if _, err := os.Stat(pkgDst); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(pkgSrc, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			isModFile := name == "go.mod"
+			isGoSource := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+			if !isModFile && !isGoSource {
+				return nil
+			}
+			rel, err := filepath.Rel(pkgSrc, path)
+			if err != nil {
+				return nil
+			}
+			cb, errC := os.ReadFile(path)
+			if errC != nil {
+				return nil
+			}
+			stagedRel := filepath.Join("sdk", pkg.Name(), rel)
+			sb, errS := os.ReadFile(filepath.Join(m.Dir, stagedRel))
+			if errS != nil || sha256.Sum256(sb) != sha256.Sum256(cb) {
+				canonRel := filepath.Join("sdk", "go", pkg.Name(), rel)
+				fmt.Printf("⚠️  %s 的暂存 SDK (%s) 与 %s 漂移（可执行 pctl sdk sync 同步）\n",
+					m.ID, stagedRel, canonRel)
+			}
+			return nil
+		})
 	}
 }
